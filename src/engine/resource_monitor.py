@@ -5,10 +5,15 @@ Tracks RAM, CPU, threads, and determines safe memory limits for out-of-core exec
 
 from __future__ import annotations
 
+import contextlib
 import os
 from typing import Any
 
 import psutil
+
+_PROCESS = psutil.Process(os.getpid())
+with contextlib.suppress(Exception):
+    psutil.cpu_percent(interval=None)
 
 
 class ResourceMonitor:
@@ -21,8 +26,7 @@ class ResourceMonitor:
         cpu_count = os.cpu_count() or 1
         cpu_percent = psutil.cpu_percent(interval=None)
 
-        process = psutil.Process(os.getpid())
-        proc_mem = process.memory_info().rss
+        proc_mem = _PROCESS.memory_info().rss
 
         return {
             "total_ram_gb": round(vm.total / (1024 ** 3), 2),
@@ -36,14 +40,19 @@ class ResourceMonitor:
 
     @staticmethod
     def calculate_safe_memory_limit(reserve_ratio: float = 0.6) -> str:
-        """Calculate a safe DuckDB memory limit string (e.g. '4GB' or '8GB')."""
+        """Calculate a safe DuckDB memory limit string (e.g. '4GB', '8GB', or '512MB')."""
         vm = psutil.virtual_memory()
-        available_gb = vm.available / (1024 ** 3)
-        total_gb = vm.total / (1024 ** 3)
+        available_mb = vm.available / (1024 ** 2)
+        total_mb = vm.total / (1024 ** 2)
 
-        # Allocate between 2GB and 8GB depending on available RAM
-        safe_gb = max(2.0, min(8.0, available_gb * reserve_ratio))
-        if total_gb < 16.0:
-            safe_gb = min(safe_gb, 4.0)
+        cap_mb = min(available_mb * reserve_ratio, total_mb * 0.6, 8192.0)
+        if total_mb < 16384.0:
+            cap_mb = min(cap_mb, 4096.0)
 
-        return f"{int(safe_gb)}GB"
+        safe_mb = max(512.0, cap_mb)
+        # Never exceed 80% of total physical RAM even on sub-1GB containers
+        safe_mb = min(safe_mb, max(256.0, total_mb * 0.8))
+
+        if safe_mb >= 2048.0:
+            return f"{int(safe_mb // 1024)}GB"
+        return f"{int(safe_mb)}MB"

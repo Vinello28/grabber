@@ -13,7 +13,6 @@ from src.ui.components.filter_battery import render_filter_battery
 
 def test_render_filter_battery_empty_schema():
     """Verify render_filter_battery returns empty lists gracefully when schema has no columns."""
-    engine = DuckDBEngine()
     empty_schema = DatasetSchema(
         source_path="dummy/path",
         source_format="csv",
@@ -28,7 +27,9 @@ def test_render_filter_battery_empty_schema():
     ]
 
     from src.core.models import BooleanOperator
-    filters, search, search_cols, filter_logic, global_search_logic, filter_groups, filter_group_logic = render_filter_battery(empty_schema, engine)
+
+    with DuckDBEngine() as engine:
+        filters, search, search_cols, filter_logic, global_search_logic, filter_groups, filter_group_logic = render_filter_battery(empty_schema, engine)
     assert filters == []
     assert search is None
     assert search_cols is None

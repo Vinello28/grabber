@@ -15,7 +15,7 @@
   <meta property="og:url" content="https://vinello28.github.io/grabber/">
   <meta property="og:title" content="Grabber — Big Data Analytical Engine & GUI">
   <meta property="og:description" content="Analyze 70GB+ Datasets on standard workstations with flat memory and vectorized columnar speed.">
-  <meta property="og:image" content="assets/icon.png">
+  <meta property="og:image" content="https://vinello28.github.io/grabber/assets/icon.png">
 
   <!-- Favicon -->
   <link rel="icon" type="image/x-icon" href="assets/favicon.ico">
@@ -34,7 +34,7 @@
       <a href="#" class="brand" aria-label="Grabber Home">
         <img src="assets/icon.png" alt="Grabber Logo" class="brand-icon">
         <span>Grabber</span>
-        <span class="brand-badge" id="app-version">v1.2.0</span>
+        <span class="brand-badge" id="app-version">v1.5.5</span>
       </a>
 
       <!-- Desktop Nav Links -->
@@ -217,7 +217,7 @@
         <div class="metric-card">
           <div class="metric-value gradient-text-green">~28 MB</div>
           <div class="metric-label">Constant RAM Profile</div>
-          <div class="metric-desc">Iterative streaming XML parser ($O(1)$ memory consumption).</div>
+          <div class="metric-desc">Iterative streaming XML parser (O(1) memory consumption).</div>
         </div>
 
         <div class="metric-card">
@@ -339,8 +339,8 @@
             Search across every text column simultaneously with sanitization for quotes and multi-word tokenized conjuncts. Seamless pagination offset recovery ensures no false empty results.
           </p>
           <div class="feature-pill-list">
-            <span class="feature-pill">Multi-Word AND</span>
-            <span class="feature-pill">Typo Tolerant</span>
+            <span class="feature-pill">Multi-Word AND/OR</span>
+            <span class="feature-pill">Quote Sanitization</span>
             <span class="feature-pill">Auto Offset Reset</span>
           </div>
         </div>
@@ -356,12 +356,12 @@
           </div>
           <h3 class="feature-title">Streaming Exporter (CSV, Parquet, JSON)</h3>
           <p class="feature-desc">
-            Push filtered results directly to compressed Parquet or CSV on disk via analytical stream pipelines without staging intermediate rows in RAM.
+            Push filtered results directly to compressed Parquet, CSV, or JSON on disk via analytical stream pipelines without staging intermediate rows in RAM.
           </p>
           <div class="feature-pill-list">
             <span class="feature-pill">Zero Overhead</span>
             <span class="feature-pill">Direct Download</span>
-            <span class="feature-pill">Custom Delimiters</span>
+            <span class="feature-pill">ZSTD Parquet</span>
           </div>
         </div>
       </div>
@@ -613,7 +613,7 @@
               <li>• Built-in loopback IP resolver (bypasses sandbox)</li>
             </ul>
           </div>
-          <a href="https://github.com/Vinello28/grabber/releases/latest" class="btn btn-green">
+          <a href="https://github.com/Vinello28/grabber/releases/latest" target="_blank" rel="noopener noreferrer" class="btn btn-green">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
             Download for Windows
           </a>
@@ -635,7 +635,7 @@
               <li>• Runs in its own native window: Dock icon, Cmd+Q, no stray processes</li>
             </ul>
           </div>
-          <a href="https://github.com/Vinello28/grabber/releases/latest" class="btn btn-green">
+          <a href="https://github.com/Vinello28/grabber/releases/latest" target="_blank" rel="noopener noreferrer" class="btn btn-green">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
             Download for macOS
           </a>
@@ -660,7 +660,7 @@
               <li>• Opens in your default browser (no embedded window)</li>
             </ul>
           </div>
-          <a href="https://github.com/Vinello28/grabber/releases/latest" class="btn btn-green">
+          <a href="https://github.com/Vinello28/grabber/releases/latest" target="_blank" rel="noopener noreferrer" class="btn btn-green">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
             Download for Linux
           </a>
@@ -719,15 +719,14 @@
 git clone https://github.com/Vinello28/grabber.git
 cd grabber
 
-# 2. Run one-click startup script (handles virtualenv &amp; dependencies automatically)
-./run.sh          # macOS &amp; Linux
-run.bat           # Windows Command Prompt
-
-# Or manual execution:
+# 2. Install dependencies into a virtual environment
 python3 -m venv .venv
-source .venv/bin/activate
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-python run.py</code></pre>
+
+# 3. Launch with one-click startup script (or python run.py)
+./run.sh                          # macOS &amp; Linux
+run.bat                           # Windows Command Prompt</code></pre>
           </div>
         </div>
       </div>

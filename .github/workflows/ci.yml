@@ -1,0 +1,43 @@
+name: CI Checks
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  lint-type-test:
+    name: Lint, Type Check & Test Suite
+    runs-on: ubuntu-latest
+
+    env:
+      PYTHONIOENCODING: "utf-8"
+      PYTHONUTF8: "1"
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest ruff mypy
+
+      - name: Run Ruff lint
+        run: ruff check .
+
+      - name: Run Mypy type check
+        run: mypy --check-untyped-defs src desktop_entrypoint.py run.py build_executable.py
+
+      - name: Run Pytest suite
+        run: pytest -v

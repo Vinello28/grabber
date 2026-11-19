@@ -264,5 +264,36 @@
   1. Usare `cursor.fetchall()` per query su metadati come `DESCRIBE`, iterando su tuple native C `(col_name, col_type, ...)`.
   2. Usare `cursor.to_arrow_table()` per il campionamento dati, estraendo campioni e cardinalità per i tipi categorici con operazioni colonnari native PyArrow (`chunk.drop_null().unique()`), eliminando il transito da Pandas.
 
+## DuckDB 2.0 Cursor Consumption Before `.sql()`
+- In DuckDB 2.0, lasciare un cursore aperto consumando parzialmente una query con `.fetchone()` provoca `ResourceInUseException` quando la stessa connessione esegue subito dopo `.sql(...)`; d'altro canto `conn.cursor()` separati non condividono il catalogo delle `TEMP TABLE`.
+- **Rule**: Usare un helper centralizzato (`_fetch_one`) che consuma sempre con `.fetchall()` prima di invocare `.sql(...)` sulla medesima connessione proprietaria delle tabelle temporanee.
+
+## De Morgan Negation in Multi-Term `NOT_CONTAINS`
+- Negare separatamente i termini con l'operatore sbagliato inverte la semantica booleana (`NOT (A OR B)` richiede `NOT A AND NOT B`, mentre `NOT (A AND B)` richiede `NOT A OR NOT B`, gestendo esplicitamente i `NULL`).
+- **Rule**: Applicare sempre la legge di De Morgan quando si negano espressioni multi-termine (`NOT_CONTAINS`) e coprire entrambi i rami (`AND`/`OR`) con test dedicati.
+
+## Materialization Flag vs Truthiness on Selective Temp-Table Caching
+- Basarsi sul fatto che il fingerprint dei filtri sia `"empty"` o non-vuoto fa saltare la rimaterializzazione quando si passa da una query filtrata a una non filtrata, restituendo risultati filtrati stantii dalla `_active_query_cache`.
+- **Rule**: Tracciare lo stato effettivo della cache temporanea con un flag booleano dedicato (`_active_query_is_materialized`), distinguendo chiaramente il percorso diretto su sorgente dal percorso su tabella materializzata.
+
+## Streamlit Widget Identity Stability & State Mutations
+- Mutare in post-esecuzione una chiave associata a un widget già istanziato causa `StreamlitWidgetAlreadyInstantiatedError`; inoltre, passare `value=` dinamico a `st.text_input` senza `key=` cambia l'ID interno del widget al cambio di stato e scarta l'input utente successivo.
+- **Rule**:
+  1. Eseguire i reset completi dei filtri/widget tramite callback `on_click=` (prima del rerun del body).
+  2. Dare sempre un `key=` esplicito ai `st.text_input` persistenti (come `dataset_path_input`) e aggiornare quella chiave soltanto prima della creazione del widget.
+
+## Root `.txt` Files vs Subdirectory Datasets in `DatasetDetector`
+- La presenza di file `README.txt` nella root di una cartella contenente dataset in sottocartelle (`2023/*.parquet`) non deve bloccare la discesa ricorsiva né far classificare la cartella come CSV testuale.
+- **Rule**: Se la scansione di primo livello trova solo file `.txt` e sono presenti sottodirectory, ispezionare le sottocartelle e dare precedenza ai formati primari (`parquet`, `csv`, `xml`).
+
+## Out-of-Process Native File Pickers
+- Istanziare `tk.Tk()` dai thread worker di Streamlit provoca crash NSWindow/GUI su macOS e race condition cross-platform.
+- **Rule**: Eseguire sempre i picker file/cartella nativi fuori processo (`osascript` su macOS, `zenity`/`kdialog` su Linux o sottoprocesso dedicati `--pick-folder`/`--pick-file`).
+
+## CI Tag-Ref Guard in Build Version Sync
+- Leggere `GITHUB_REF_NAME` senza controllare `GITHUB_REF_TYPE == "tag"` (o `refs/tags/`) sovrascrive `src/core/version.py` con nomi di branch (`main`) durante i normali run CI.
+- **Rule**: Sincronizzare `__version__` solo da riferimenti tag espliciti e validati con `packaging.version.Version` + `git describe --tags --exact-match`.
+
+
 
 

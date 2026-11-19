@@ -69,15 +69,16 @@ The application maintains a strict separation of concerns across presentation, c
   - 🔢 **Numeric**: Operators `Range (Min - Max)`, `>`, `>=`, `<`, `<=`, `=`, `Is null`.
   - 🏷️ **Categorical**: Multi-select (`In`, `Not In`), dynamic extraction of unique values.
   - 📅 **Date**: Temporal date range filters.
+  - ☑️ **Boolean**: True / False filters.
 - **Global Rapid Search**: Instant search across all text columns simultaneously (e.g. search by *Tax Code*, *Recipient*, or keywords).
 - **Group By & Aggregations (Group By / Distinct)**:
   - Grouping across multiple simultaneous columns.
   - Dynamic metrics: `COUNT(*)`, `COUNT DISTINCT`, `SUM`, `AVG`, `MIN`, `MAX`.
-  - Tabular data view and instantaneous bar charts.
+  - Tabular data view, CSV export, and instantaneous bar charts.
 - **Streaming Export**:
   - Export filtered records directly to file (`.csv`, `.parquet`, `.json`).
   - Streamed directly from the analytical engine to disk without accumulating rows in RAM.
-  - Direct in-browser download for files up to 150 MB.
+  - Direct in-browser download for files up to 50 MB.
 - **Instant Pagination Caching**: Vectorized query result materialization eliminates repeated full-dataset scans when navigating between preview pages, achieving sub-millisecond (< 1 ms) page flips even on 20M+ record files.
 - **Persistent Parquet Indexing & Cache Controls**: One-click streaming conversion of large CSV and XML datasets into compressed columnar Parquet (ZSTD), speeding up analytical queries and sorting by up to 20x. Includes granular per-dataset removal and global disk space cleanup in the sidebar.
 - **Live Hardware Monitor**:
@@ -115,7 +116,7 @@ pip install -r requirements.txt
 python run.py
 ```
 
-The application automatically opens in your default web browser at `http://localhost:8501`.
+The application automatically opens in your default web browser at `http://127.0.0.1:8501`.
 
 ---
 
@@ -170,11 +171,15 @@ pytest -v
 ```text
 grabber/
 ├── src/
-│   ├── core/                  # Domain entities, data models, and interfaces
+│   ├── core/                  # Domain entities, data models, updater, paths, and interfaces
 │   │   ├── models.py          # DataType, ColumnMeta, FilterRule, QuerySpec
-│   │   └── interfaces.py      # IDatasetAdapter, IQueryEngine
+│   │   ├── interfaces.py      # IDatasetAdapter, IQueryEngine
+│   │   ├── paths.py           # Cross-platform cache & spillover directory resolution
+│   │   ├── updater.py         # GitHub Releases update checker & secure downloader
+│   │   └── version.py         # Single source of truth for version & license metadata
 │   ├── adapters/              # Connectors for data formats
 │   │   ├── detector.py        # Format and path sniffer
+│   │   ├── type_utils.py      # Shared DuckDB/Arrow type classification & escaping
 │   │   ├── csv_adapter.py     # Streaming CSV connector
 │   │   ├── parquet_adapter.py # Parquet scanner connector
 │   │   └── xml_adapter.py     # Streaming XML parser and Parquet converter
@@ -184,6 +189,8 @@ grabber/
 │   │   └── resource_monitor.py# Hardware telemetry and memory capping
 │   └── ui/                    # Reactive Streamlit graphical interface
 │       ├── app.py             # Main application entrypoint
+│       ├── file_picker.py     # Subprocess-safe native OS file/folder pickers
+│       ├── state_manager.py   # Dataset-switch session state reset manager
 │       └── components/        # Modular GUI components
 │           ├── system_stats.py
 │           ├── dataset_selector.py
@@ -191,8 +198,12 @@ grabber/
 │           ├── data_viewer.py
 │           ├── aggregations.py
 │           ├── export_panel.py
-│           └── cache_controls.py
+│           ├── cache_controls.py
+│           └── update_checker.py
 ├── tests/                     # Unit and integration test suite
+├── desktop_entrypoint.py      # Native pywebview desktop window + child server entrypoint
+├── grabber.spec               # PyInstaller cross-platform bundle specification
+├── build_executable.py        # Automated standalone binary compiler script
 ├── run.py                     # Universal Python launcher
 ├── run.sh                     # Quickstart script for macOS / Linux
 ├── run.bat                    # Quickstart script for Windows

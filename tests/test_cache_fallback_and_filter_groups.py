@@ -23,6 +23,13 @@ from src.engine.duckdb_engine import DuckDBEngine
 from src.engine.query_builder import QueryBuilder
 
 
+@pytest.fixture(autouse=True)
+def isolated_cache_dir(monkeypatch, tmp_path: Path):
+    cache_dir = tmp_path / "isolated_grabber_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("GRABBER_CACHE_DIR", str(cache_dir))
+
+
 @pytest.fixture
 def sample_csv_dataset():
     """Create a temporary CSV file with sample records."""

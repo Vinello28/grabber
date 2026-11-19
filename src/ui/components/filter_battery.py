@@ -1,13 +1,14 @@
 """
 Dynamic Filter Battery UI component.
 Adapts to any dataset schema, generating type-specific filter widgets
-(text, numeric, categorical, date) and a global quick search bar.
+(text, numeric, categorical, date, boolean) and a global quick search bar.
 Supports Notion / Airtable style nested filter groups.
 """
 
 from __future__ import annotations
 
-import re
+import datetime
+import math
 import uuid
 from typing import Any
 
@@ -25,6 +26,11 @@ from src.core.models import (
 )
 from src.engine.duckdb_engine import DuckDBEngine
 from src.engine.query_builder import QueryBuilder
+from src.ui.state_manager import (
+    DYNAMIC_WIDGET_PREFIXES,
+    clear_entry_value_widget_keys,
+    clear_group_widget_keys,
+)
 
 
 def get_type_icon(dtype: DataType) -> str:
@@ -37,6 +43,59 @@ def get_type_icon(dtype: DataType) -> str:
     if dtype == DataType.BOOLEAN:
         return "☑️"
     return "🔤"
+
+
+def _default_operator_for_type(dtype: DataType) -> str:
+    if dtype in (DataType.NUMERIC, DataType.DATE):
+        return FilterOperator.BETWEEN.value
+    if dtype == DataType.CATEGORICAL:
+        return FilterOperator.IN_LIST.value
+    if dtype == DataType.BOOLEAN:
+        return FilterOperator.EQUALS.value
+    return FilterOperator.CONTAINS.value
+
+
+def _operator_input_shape(op: FilterOperator) -> str:
+    if op in (FilterOperator.IS_NULL, FilterOperator.IS_NOT_NULL):
+        return "null_check"
+    if op in (FilterOperator.IN_LIST, FilterOperator.NOT_IN_LIST):
+        return "multi"
+    if op == FilterOperator.BETWEEN:
+        return "between"
+    return "scalar"
+
+
+def _clear_all_filters_callback() -> None:
+    """Callback invoked before widget instantiation to safely clear all filter/search state."""
+    for k in list(st.session_state.keys()):
+        if isinstance(k, str) and any(k.startswith(pfx) for pfx in DYNAMIC_WIDGET_PREFIXES):
+            del st.session_state[k]
+
+    for state_key in (
+        "global_search_val",
+        "input_global_search",
+        "global_search_cols_val",
+        "multiselect_global_search_cols",
+        "global_search_logic_val",
+        "radio_global_search_logic",
+        "filter_groups_comb_logic",
+        "radio_filter_groups_comb_logic",
+        "_prev_filter_signature",
+    ):
+        if state_key in st.session_state:
+            del st.session_state[state_key]
+
+    st.session_state["filter_groups_state"] = [
+        {
+            "id": "grp_1",
+            "logic": BooleanOperator.AND.value,
+            "entries": [],
+        }
+    ]
+    st.session_state["filter_entries"] = []
+    st.session_state["current_page"] = 1
+    if "page_num_input" in st.session_state:
+        st.session_state["page_num_input"] = 1
 
 
 def render_filter_battery(
@@ -92,22 +151,26 @@ def render_filter_battery(
     col_search, col_cols = st.columns([3, 2])
 
     with col_search:
+        if "input_global_search" not in st.session_state:
+            st.session_state["input_global_search"] = st.session_state.get("global_search_val", "")
         global_search = st.text_input(
             "Cerca parola chiave o codice (es. Codice Fiscale, Denominazione...):",
-            value=st.session_state.get("global_search_val", ""),
             placeholder="Digita termini separati da virgola (es. Roma, Milano)...",
             key="input_global_search",
         )
         st.session_state["global_search_val"] = global_search
 
-        saved_gs_logic = st.session_state.get("global_search_logic_val", BooleanOperator.AND.value)
-        gs_idx = 0 if saved_gs_logic != BooleanOperator.OR.value else 1
+        if "radio_global_search_logic" not in st.session_state:
+            st.session_state["radio_global_search_logic"] = st.session_state.get(
+                "global_search_logic_val", BooleanOperator.AND.value
+            )
         selected_gs_logic = st.radio(
             "Corrispondenza termini ricerca rapida:",
             options=[BooleanOperator.AND.value, BooleanOperator.OR.value],
-            format_func=lambda x: "Tutti i termini (AND)" if x == BooleanOperator.AND.value else "Almeno un termine (OR)",
+            format_func=lambda x: (
+                "Tutti i termini (AND)" if x == BooleanOperator.AND.value else "Almeno un termine (OR)"
+            ),
             horizontal=True,
-            index=gs_idx,
             key="radio_global_search_logic",
         )
         st.session_state["global_search_logic_val"] = selected_gs_logic
@@ -117,20 +180,27 @@ def render_filter_battery(
         c.name for c in schema.columns
         if c.data_type in (DataType.TEXT, DataType.CATEGORICAL, DataType.UNKNOWN)
     ]
-
-    saved_search_cols = st.session_state.get("global_search_cols_val", [])
-    valid_search_cols = [c for c in saved_search_cols if c in text_columns]
+    searchable_options = text_columns if text_columns else schema.column_names
 
     if "multiselect_global_search_cols" in st.session_state:
         st.session_state["multiselect_global_search_cols"] = [
-            c for c in st.session_state["multiselect_global_search_cols"] if c in text_columns
+            c for c in st.session_state["multiselect_global_search_cols"] if c in searchable_options
+        ]
+    else:
+        saved_search_cols = st.session_state.get("global_search_cols_val", [])
+        st.session_state["multiselect_global_search_cols"] = [
+            c for c in saved_search_cols if c in searchable_options
         ]
 
     with col_cols:
+        col_label = (
+            "Cerca su colonne specifiche (default: tutte testuali):"
+            if text_columns
+            else "Cerca su colonne specifiche (default: tutte le colonne):"
+        )
         search_cols = st.multiselect(
-            "Cerca su colonne specifiche (default: tutte testuali):",
-            options=text_columns,
-            default=valid_search_cols,
+            col_label,
+            options=searchable_options,
             key="multiselect_global_search_cols",
         )
         st.session_state["global_search_cols_val"] = search_cols
@@ -140,11 +210,7 @@ def render_filter_battery(
 
     first_col = schema.columns[0] if schema.columns else None
     first_col_name = first_col.name if first_col else ""
-    default_op = (
-        FilterOperator.BETWEEN.value
-        if (first_col and first_col.is_numeric())
-        else FilterOperator.CONTAINS.value
-    )
+    default_op = _default_operator_for_type(first_col.data_type) if first_col else FilterOperator.CONTAINS.value
 
     # Top Toolbar
     col_btn_add_f, col_btn_add_g, col_btn_clear = st.columns([2, 2.5, 3.5])
@@ -166,7 +232,11 @@ def render_filter_battery(
             st.rerun()
 
     with col_btn_add_g:
-        if st.button("📁 Aggiungi Gruppo", use_container_width=True, help="Crea un nuovo gruppo di filtri con logica indipendente"):
+        if st.button(
+            "📁 Aggiungi Gruppo",
+            use_container_width=True,
+            help="Crea un nuovo gruppo di filtri con logica indipendente",
+        ):
             new_grp_id = f"grp_{uuid.uuid4().hex[:6]}"
             st.session_state["filter_groups_state"].append({
                 "id": new_grp_id,
@@ -185,44 +255,16 @@ def render_filter_battery(
             st.rerun()
 
     with col_btn_clear:
-        if st.button("🧹 Rimuovi Tutti", use_container_width=True):
-            for k in list(st.session_state.keys()):
-                if isinstance(k, str) and any(
-                    k.startswith(pfx)
-                    for pfx in (
-                        "col_sel_",
-                        "op_sel_",
-                        "val_single_",
-                        "val_min_",
-                        "val_max_",
-                        "val_multi_",
-                        "term_logic_",
-                        "del_btn_",
-                        "radio_grp_logic_",
-                        "del_grp_btn_",
-                        "add_cond_btn_",
-                    )
-                ):
-                    del st.session_state[k]
-            st.session_state["filter_groups_state"] = [
-                {
-                    "id": "grp_1",
-                    "logic": BooleanOperator.AND.value,
-                    "entries": [],
-                }
-            ]
-            st.session_state["filter_entries"] = []
-            st.session_state["global_search_val"] = ""
-            st.session_state["input_global_search"] = ""
-            st.rerun()
+        st.button("🧹 Rimuovi Tutti", use_container_width=True, on_click=_clear_all_filters_callback)
 
     groups_count = len(st.session_state["filter_groups_state"])
     filter_group_logic = BooleanOperator.AND
 
-    # Inter-group combination toggle if multiple groups exist
     if groups_count >= 2:
-        saved_fg_comb = st.session_state.get("filter_groups_comb_logic", BooleanOperator.AND.value)
-        fg_comb_idx = 0 if saved_fg_comb != BooleanOperator.OR.value else 1
+        if "radio_filter_groups_comb_logic" not in st.session_state:
+            st.session_state["radio_filter_groups_comb_logic"] = st.session_state.get(
+                "filter_groups_comb_logic", BooleanOperator.AND.value
+            )
         st.markdown("---")
         selected_fg_comb = st.radio(
             "Combina i gruppi di filtri tra loro con:",
@@ -233,7 +275,6 @@ def render_filter_battery(
                 else "🔀 ALMENO UN gruppo deve essere verificato (OPPURE / OR)"
             ),
             horizontal=True,
-            index=fg_comb_idx,
             key="radio_filter_groups_comb_logic",
         )
         st.session_state["filter_groups_comb_logic"] = selected_fg_comb
@@ -277,15 +318,15 @@ def render_filter_battery(
                 )
 
         with st.container(border=True):
-            # Group Header Card
             h_col1, h_col2, h_col3 = st.columns([2.2, 5.8, 2.0])
             with h_col1:
                 st.markdown(f"##### 📁 Gruppo {grp_idx + 1}")
 
             with h_col2:
                 if len(entries) >= 2:
-                    saved_grp_logic = grp.get("logic", BooleanOperator.AND.value)
-                    gl_idx = 0 if saved_grp_logic != BooleanOperator.OR.value else 1
+                    grp_logic_key = f"radio_grp_logic_{grp_id}"
+                    if grp_logic_key not in st.session_state:
+                        st.session_state[grp_logic_key] = grp.get("logic", BooleanOperator.AND.value)
                     chosen_gl = st.radio(
                         "Condizioni in questo gruppo:",
                         options=[BooleanOperator.AND.value, BooleanOperator.OR.value],
@@ -295,15 +336,16 @@ def render_filter_battery(
                             else "Almeno una condizione (O / OR)"
                         ),
                         horizontal=True,
-                        index=gl_idx,
-                        key=f"radio_grp_logic_{grp_id}",
+                        key=grp_logic_key,
                     )
                     grp["logic"] = chosen_gl
                 else:
                     grp["logic"] = grp.get("logic", BooleanOperator.AND.value)
 
             with h_col3:
-                if groups_count > 1 and st.button("🗑️ Elimina Gruppo", key=f"del_grp_btn_{grp_id}", use_container_width=True):
+                if groups_count > 1 and st.button(
+                    "🗑️ Elimina Gruppo", key=f"del_grp_btn_{grp_id}", use_container_width=True
+                ):
                     groups_to_delete.append(grp_id)
 
             group_rules: list[FilterRule] = []
@@ -314,7 +356,6 @@ def render_filter_battery(
                     entry["id"] = uuid.uuid4().hex[:8]
                 entry_id = entry["id"]
 
-                # Inter-rule connector badge inside group
                 if e_idx > 0:
                     grp_logic_val = grp.get("logic", BooleanOperator.AND.value)
                     conn_text = "— E (AND) —" if grp_logic_val == BooleanOperator.AND.value else "— OPPURE (OR) —"
@@ -331,8 +372,11 @@ def render_filter_battery(
                 if current_col not in column_map:
                     current_col = first_col_name
                     entry["column"] = current_col
+                    if current_col in column_map:
+                        entry["operator"] = _default_operator_for_type(column_map[current_col].data_type)
                     entry["value"] = ""
                     entry["value_to"] = ""
+                    clear_entry_value_widget_keys(entry_id)
 
                 if not current_col or current_col not in column_map:
                     continue
@@ -355,18 +399,16 @@ def render_filter_battery(
                         "Colonna",
                         options=col_display_options,
                         index=curr_idx,
-                        key=f"col_sel_{entry_id}",
+                        key=col_widget_key,
                     )
                     selected_col_name = col_name_by_display[sel_display]
                     if selected_col_name != current_col:
                         entry["column"] = selected_col_name
                         new_meta = column_map[selected_col_name]
-                        entry["operator"] = (
-                            FilterOperator.BETWEEN.value
-                            if new_meta.is_numeric()
-                            else FilterOperator.CONTAINS.value
-                        )
+                        entry["operator"] = _default_operator_for_type(new_meta.data_type)
                         entry["value"] = ""
+                        entry["value_to"] = ""
+                        clear_entry_value_widget_keys(entry_id)
                         st.rerun()
 
                 # Select Operator tailored to type
@@ -386,6 +428,27 @@ def render_filter_battery(
                         index=allowed_ops.index(curr_op),
                         key=f"op_sel_{entry_id}",
                     )
+                    if sel_op.value != curr_op_val:
+                        prev_shape = _operator_input_shape(curr_op)
+                        new_shape = _operator_input_shape(sel_op)
+                        entry["operator"] = sel_op.value
+                        if prev_shape != new_shape or new_shape == "null_check":
+                            entry["value"] = ""
+                            entry["value_to"] = ""
+                            for pfx in (
+                                "val_min_",
+                                "val_max_",
+                                "val_multi_",
+                                "val_single_",
+                                "val_date_min_",
+                                "val_date_max_",
+                                "val_date_single_",
+                                "val_bool_",
+                            ):
+                                k = f"{pfx}{entry_id}"
+                                if k in st.session_state:
+                                    del st.session_state[k]
+                            st.rerun()
                     entry["operator"] = sel_op.value
 
                 # Input Values tailored to operator & type
@@ -402,7 +465,7 @@ def render_filter_battery(
                         entries_to_delete.append((grp_id, entry_id))
 
                 # Build FilterRule object if valid
-                if _is_filter_valid(sel_op, val, val_to):
+                if _is_filter_valid(sel_op, val, val_to, dtype=dtype):
                     term_logic_val = entry.get("term_logic", BooleanOperator.OR.value)
                     term_logic_enum = (
                         BooleanOperator(term_logic_val)
@@ -444,6 +507,9 @@ def render_filter_battery(
 
     # Process deletions
     if groups_to_delete:
+        for grp in st.session_state["filter_groups_state"]:
+            if grp["id"] in groups_to_delete:
+                clear_group_widget_keys(grp)
         st.session_state["filter_groups_state"] = [
             g for g in st.session_state["filter_groups_state"] if g["id"] not in groups_to_delete
         ]
@@ -458,16 +524,8 @@ def render_filter_battery(
             for grp in st.session_state["filter_groups_state"]:
                 if grp["id"] == grp_id:
                     grp["entries"] = [e for e in grp["entries"] if e.get("id") != entry_id]
-            for prefix in (
-                "col_sel_",
-                "op_sel_",
-                "val_single_",
-                "val_min_",
-                "val_max_",
-                "val_multi_",
-                "term_logic_",
-                "del_btn_",
-            ):
+            clear_entry_value_widget_keys(entry_id)
+            for prefix in ("col_sel_", "del_btn_"):
                 k = f"{prefix}{entry_id}"
                 if k in st.session_state:
                     del st.session_state[k]
@@ -478,7 +536,6 @@ def render_filter_battery(
         e for grp in st.session_state["filter_groups_state"] for e in grp.get("entries", [])
     ]
 
-    # Overall filter logic
     overall_filter_logic = (
         compiled_filter_groups[0].logic
         if len(compiled_filter_groups) == 1
@@ -544,28 +601,47 @@ def _get_allowed_operators(dtype: DataType) -> list[FilterOperator]:
             FilterOperator.IS_NULL,
             FilterOperator.IS_NOT_NULL,
         ]
-    elif dtype == DataType.CATEGORICAL:
+    if dtype == DataType.DATE:
+        return [
+            FilterOperator.BETWEEN,
+            FilterOperator.GTE,
+            FilterOperator.LTE,
+            FilterOperator.GT,
+            FilterOperator.LT,
+            FilterOperator.EQUALS,
+            FilterOperator.NOT_EQUALS,
+            FilterOperator.IS_NULL,
+            FilterOperator.IS_NOT_NULL,
+        ]
+    if dtype == DataType.BOOLEAN:
+        return [
+            FilterOperator.EQUALS,
+            FilterOperator.NOT_EQUALS,
+            FilterOperator.IS_NULL,
+            FilterOperator.IS_NOT_NULL,
+        ]
+    if dtype == DataType.CATEGORICAL:
         return [
             FilterOperator.IN_LIST,
             FilterOperator.NOT_IN_LIST,
             FilterOperator.CONTAINS,
-            FilterOperator.EQUALS,
-            FilterOperator.NOT_EQUALS,
-            FilterOperator.IS_NULL,
-            FilterOperator.IS_NOT_NULL,
-        ]
-    else:  # Text default
-        return [
-            FilterOperator.CONTAINS,
             FilterOperator.NOT_CONTAINS,
-            FilterOperator.STARTS_WITH,
-            FilterOperator.ENDS_WITH,
             FilterOperator.EQUALS,
             FilterOperator.NOT_EQUALS,
-            FilterOperator.REGEX,
             FilterOperator.IS_NULL,
             FilterOperator.IS_NOT_NULL,
         ]
+    return [
+        FilterOperator.CONTAINS,
+        FilterOperator.NOT_CONTAINS,
+        FilterOperator.STARTS_WITH,
+        FilterOperator.ENDS_WITH,
+        FilterOperator.EQUALS,
+        FilterOperator.NOT_EQUALS,
+        FilterOperator.REGEX,
+        FilterOperator.IS_NULL,
+        FilterOperator.IS_NOT_NULL,
+    ]
 
 
 def _get_op_label(op: FilterOperator) -> str:
@@ -590,6 +666,23 @@ def _get_op_label(op: FilterOperator) -> str:
     return labels.get(op, op.value)
 
 
+def _scalar_str_default(raw: Any) -> str:
+    if raw is None or isinstance(raw, (list, tuple, set)):
+        return ""
+    return str(raw)
+
+
+def _parse_date_widget_val(raw: Any) -> datetime.date | None:
+    if isinstance(raw, datetime.date) and not isinstance(raw, datetime.datetime):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        return datetime.date.fromisoformat(raw.strip()[:10])
+    except ValueError:
+        return None
+
+
 def _render_value_inputs(
     entry_id: str,
     entry: dict[str, Any],
@@ -601,115 +694,213 @@ def _render_value_inputs(
         st.caption("Nessun parametro richiesto")
         return None, None
 
+    if meta.data_type == DataType.BOOLEAN:
+        bool_key = f"val_bool_{entry_id}"
+        if bool_key not in st.session_state:
+            parsed = QueryBuilder._parse_bool_literal(entry.get("value"))
+            st.session_state[bool_key] = True if parsed is None else parsed
+        sel_bool = st.selectbox(
+            "Valore booleano:",
+            options=[True, False],
+            format_func=lambda b: "Vero (True)" if b else "Falso (False)",
+            key=bool_key,
+        )
+        return sel_bool, None
+
+    if meta.data_type == DataType.DATE:
+        if op == FilterOperator.BETWEEN:
+            d_c1, d_c2 = st.columns(2)
+            min_key = f"val_date_min_{entry_id}"
+            max_key = f"val_date_max_{entry_id}"
+            if min_key not in st.session_state:
+                st.session_state[min_key] = _parse_date_widget_val(entry.get("value"))
+            if max_key not in st.session_state:
+                st.session_state[max_key] = _parse_date_widget_val(entry.get("value_to"))
+            with d_c1:
+                d_min = st.date_input(
+                    "Data inizio",
+                    min_value=datetime.date(1900, 1, 1),
+                    max_value=datetime.date(2100, 12, 31),
+                    key=min_key,
+                )
+            with d_c2:
+                d_max = st.date_input(
+                    "Data fine",
+                    min_value=datetime.date(1900, 1, 1),
+                    max_value=datetime.date(2100, 12, 31),
+                    key=max_key,
+                )
+            s_min = d_min.isoformat() if isinstance(d_min, datetime.date) else ""
+            s_max = d_max.isoformat() if isinstance(d_max, datetime.date) else ""
+            if isinstance(d_min, datetime.date) and isinstance(d_max, datetime.date) and d_min > d_max:
+                st.caption("ℹ️ Data inizio successiva a data fine: l'intervallo verrà scambiato automaticamente")
+            return s_min, s_max
+
+        single_date_key = f"val_date_single_{entry_id}"
+        if single_date_key not in st.session_state:
+            st.session_state[single_date_key] = _parse_date_widget_val(entry.get("value"))
+        d_val = st.date_input(
+            "Data",
+            min_value=datetime.date(1900, 1, 1),
+            max_value=datetime.date(2100, 12, 31),
+            key=single_date_key,
+        )
+        return (d_val.isoformat() if isinstance(d_val, datetime.date) else ""), None
+
     if op == FilterOperator.BETWEEN:
         b_c1, b_c2 = st.columns(2)
+        min_key = f"val_min_{entry_id}"
+        max_key = f"val_max_{entry_id}"
+        if min_key not in st.session_state:
+            st.session_state[min_key] = _scalar_str_default(entry.get("value"))
+        if max_key not in st.session_state:
+            st.session_state[max_key] = _scalar_str_default(entry.get("value_to"))
         with b_c1:
             min_v = st.text_input(
                 "Minimo",
-                value=str(entry.get("value", "")),
-                key=f"val_min_{entry_id}",
+                key=min_key,
                 placeholder="es. 1000",
             )
         with b_c2:
             max_v = st.text_input(
                 "Massimo",
-                value=str(entry.get("value_to", "")),
-                key=f"val_max_{entry_id}",
+                key=max_key,
                 placeholder="es. 50000",
             )
         if min_v and max_v:
             try:
-                if float(str(min_v).replace(",", ".")) > float(str(max_v).replace(",", ".")):
+                f_min = float(str(min_v).replace(",", "."))
+                f_max = float(str(max_v).replace(",", "."))
+                if not (math.isfinite(f_min) and math.isfinite(f_max)):
+                    st.caption("⚠️ Inserire valori numerici finiti")
+                elif f_min > f_max:
                     st.caption("ℹ️ Minimo superiore al massimo: l'intervallo verrà scambiato automaticamente")
             except ValueError:
                 st.caption("⚠️ Inserire valori numerici validi")
         return min_v, max_v
 
     if op in (FilterOperator.IN_LIST, FilterOperator.NOT_IN_LIST):
-        distinct_vals = engine.get_distinct_values(meta.name, limit=50)
-        curr_selected = entry.get("value", [])
-        if not isinstance(curr_selected, list):
-            curr_selected = [curr_selected] if curr_selected else []
+        distinct_vals: list[Any] = []
+        try:
+            distinct_vals = engine.get_distinct_values(meta.name, limit=50)
+        except Exception:
+            distinct_vals = []
+
+        if not distinct_vals and meta.sample_values:
+            distinct_vals = list(meta.sample_values)
+
+        multi_key = f"val_multi_{entry_id}"
+        if multi_key in st.session_state:
+            st.session_state[multi_key] = [v for v in st.session_state[multi_key] if v in distinct_vals]
+        else:
+            curr_selected = entry.get("value", [])
+            if not isinstance(curr_selected, list):
+                curr_selected = [curr_selected] if curr_selected else []
+            st.session_state[multi_key] = [v for v in curr_selected if v in distinct_vals]
 
         selected = st.multiselect(
             "Seleziona valori:",
             options=distinct_vals,
-            default=[v for v in curr_selected if v in distinct_vals],
-            key=f"val_multi_{entry_id}",
+            key=multi_key,
         )
+        if len(distinct_vals) >= 50:
+            st.caption("ℹ️ Mostrati i primi 50 valori distinti in ordine alfabetico.")
         return selected, None
 
     # Standard single or multi-value text input
     is_contains_op = op in (FilterOperator.CONTAINS, FilterOperator.NOT_CONTAINS)
     label = "Valore (separa con virgola per più termini)" if is_contains_op else "Valore"
     placeholder = "es. termine1, termine2..." if is_contains_op else "Inserisci valore..."
+    single_key = f"val_single_{entry_id}"
+    if single_key not in st.session_state:
+        st.session_state[single_key] = _scalar_str_default(entry.get("value"))
+
     val = st.text_input(
         label,
-        value=str(entry.get("value", "")),
-        key=f"val_single_{entry_id}",
+        key=single_key,
         placeholder=placeholder,
     )
 
     if is_contains_op:
-        saved_t_logic = entry.get("term_logic", BooleanOperator.OR.value)
-        t_idx = 0 if saved_t_logic == BooleanOperator.OR.value else 1
+        t_logic_key = f"term_logic_{entry_id}"
+        if t_logic_key not in st.session_state:
+            st.session_state[t_logic_key] = entry.get("term_logic", BooleanOperator.OR.value)
+        if op == FilterOperator.NOT_CONTAINS:
+            or_label = "Escludi se contiene almeno uno (consigliato per elenchi)"
+            and_label = "Escludi solo se contiene tutti i termini insieme"
+        else:
+            or_label = "Almeno uno (OR) — Consigliato per elenchi"
+            and_label = "Tutti i termini (AND)"
+
+        term_labels = {
+            BooleanOperator.OR.value: or_label,
+            BooleanOperator.AND.value: and_label,
+        }
         chosen_t_logic = st.radio(
             "Corrispondenza termini:",
             options=[BooleanOperator.OR.value, BooleanOperator.AND.value],
-            format_func=lambda x: (
-                "Almeno uno (OR) — Consigliato per elenchi"
-                if x == BooleanOperator.OR.value
-                else "Tutti i termini (AND)"
-            ),
+            format_func=lambda x: term_labels.get(x, str(x)),
             horizontal=True,
-            index=t_idx,
-            key=f"term_logic_{entry_id}",
+            key=t_logic_key,
         )
         entry["term_logic"] = chosen_t_logic
 
-    if op == FilterOperator.REGEX and val:
-        try:
-            re.compile(str(val).strip())
-        except re.error:
-            st.caption("⚠️ Espressione regolare non valida (verrà ignorata finché incompleta)")
+    if op == FilterOperator.REGEX and val and not QueryBuilder.is_valid_duckdb_regex(str(val).strip()):
+        st.caption("⚠️ Espressione regolare non valida o non supportata da DuckDB RE2 (es. lookaround/backreference)")
     elif op in (FilterOperator.GT, FilterOperator.GTE, FilterOperator.LT, FilterOperator.LTE) and val:
         try:
-            float(str(val).strip().replace(",", "."))
+            f_v = float(str(val).strip().replace(",", "."))
+            if not math.isfinite(f_v):
+                st.caption("⚠️ Inserire un numero finito")
         except ValueError:
             st.caption("⚠️ Inserire un numero valido")
 
     return val, None
 
 
-def _is_filter_valid(op: FilterOperator, val: Any, val_to: Any) -> bool:
+def _is_filter_valid(
+    op: FilterOperator,
+    val: Any,
+    val_to: Any,
+    dtype: DataType = DataType.TEXT,
+) -> bool:
     if op in (FilterOperator.IS_NULL, FilterOperator.IS_NOT_NULL):
         return True
+    if dtype == DataType.BOOLEAN:
+        return QueryBuilder._parse_bool_literal(val) is not None
+    if dtype == DataType.DATE:
+        if op == FilterOperator.BETWEEN:
+            return (
+                QueryBuilder._parse_date_or_ts_literal(val) is not None
+                and QueryBuilder._parse_date_or_ts_literal(val_to) is not None
+            )
+        return QueryBuilder._parse_date_or_ts_literal(val) is not None
     if op == FilterOperator.REGEX:
         if not val or not str(val).strip():
             return False
-        try:
-            re.compile(str(val).strip())
-            return True
-        except re.error:
-            return False
+        return QueryBuilder.is_valid_duckdb_regex(str(val).strip())
     if op == FilterOperator.BETWEEN:
         s_val, s_to = str(val).strip(), str(val_to).strip()
         if not (s_val and s_to):
             return False
         try:
-            float(s_val.replace(",", "."))
-            float(s_to.replace(",", "."))
-            return True
+            f_min = float(s_val.replace(",", "."))
+            f_max = float(s_to.replace(",", "."))
+            return math.isfinite(f_min) and math.isfinite(f_max)
         except ValueError:
             return False
     if op in (FilterOperator.GT, FilterOperator.GTE, FilterOperator.LT, FilterOperator.LTE):
         if val is None or not str(val).strip():
             return False
         try:
-            float(str(val).strip().replace(",", "."))
-            return True
+            f_val = float(str(val).strip().replace(",", "."))
+            return math.isfinite(f_val)
         except ValueError:
             return False
     if op in (FilterOperator.IN_LIST, FilterOperator.NOT_IN_LIST):
-        return isinstance(val, (list, tuple)) and len(val) > 0
+        return isinstance(val, (list, tuple, set)) and len(val) > 0
+    if op in (FilterOperator.CONTAINS, FilterOperator.NOT_CONTAINS):
+        return bool(val is not None and QueryBuilder.parse_search_tokens(str(val)))
+    if dtype == DataType.NUMERIC and op in (FilterOperator.EQUALS, FilterOperator.NOT_EQUALS):
+        return QueryBuilder._format_numeric_literal(val) is not None
     return bool(val is not None and str(val).strip())

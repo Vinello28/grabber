@@ -37,21 +37,28 @@ st.set_page_config(
 )
 
 
-@st.cache_resource
 def get_engine() -> DuckDBEngine:
-    """Instantiate and cache DuckDB analytical engine across interactions."""
-    return DuckDBEngine()
+    """Return a session-isolated DuckDB analytical engine stored in session_state."""
+    eng: DuckDBEngine | None = st.session_state.get("duckdb_engine")
+    if eng is None or getattr(eng, "conn", None) is None:
+        eng = DuckDBEngine()
+        st.session_state["duckdb_engine"] = eng
+    return eng
 
 
 def main():
     engine = get_engine()
+
+    toast_msg = st.session_state.pop("_toast_msg", None)
+    if toast_msg:
+        st.toast(toast_msg)
 
     with st.sidebar:
         st.title("Grabber")
         st.caption("Motore Analitico Out-of-Core per Big Data")
         st.divider()
 
-        render_system_stats()
+        render_system_stats(memory_limit=engine.memory_limit)
         schema = render_dataset_selector(engine)
         render_cache_controls(engine)
         render_update_checker()
@@ -69,13 +76,14 @@ def main():
         reset_dataset_ui_state()
         st.session_state["active_dataset_path"] = schema.source_path
 
-    # Double check that the database view is ready
-    try:
-        engine.ensure_view_exists()
-    except Exception:
-        with contextlib.suppress(Exception):
-            schema = engine.connect_dataset(schema.source_path)
-            st.session_state["schema"] = schema
+    # Double check that the database view is ready (skip for unindexed XML)
+    if not (schema.source_format == "xml" and engine.current_sql_source is None):
+        try:
+            engine.ensure_view_exists()
+        except Exception:
+            with contextlib.suppress(Exception):
+                schema = engine.connect_dataset(schema.source_path)
+                st.session_state["schema"] = schema
 
     # Dataset Header Banner
     st.subheader(f"📊 Dataset: `{Path(schema.source_path).name}`")
@@ -85,13 +93,16 @@ def main():
     with badge_cols[1]:
         st.metric("File Inclusi", f"{schema.file_count}")
     with badge_cols[2]:
-        if schema.total_size_bytes:
+        if schema.total_size_bytes is not None:
             gb = schema.total_size_bytes / (1024 ** 3)
-            st.metric("Dimensione Totale", f"{gb:.2f} GB" if gb >= 1.0 else f"{schema.total_size_bytes / (1024**2):.1f} MB")
+            st.metric(
+                "Dimensione Totale",
+                f"{gb:.2f} GB" if gb >= 1.0 else f"{schema.total_size_bytes / (1024 ** 2):.1f} MB",
+            )
         else:
             st.metric("Dimensione", "N/D")
     with badge_cols[3]:
-        rows_str = f"{schema.row_count_estimate:,}" if schema.row_count_estimate else "In calcolo..."
+        rows_str = f"{schema.row_count_estimate:,}" if schema.row_count_estimate is not None else "In calcolo..."
         st.metric("Record Totali", rows_str)
 
     st.divider()
@@ -169,9 +180,9 @@ def _render_welcome_screen():
     - **Rilevamento automatico**: Individua colonne e tipologie di dati per CSV, Parquet e XML.
     - **Elaborazione Out-of-Core**: Esegue query analitiche vettorializzate con DuckDB e spillover su disco.
     - **Paginazione ultra-rapida e indicizzazione**: Risultati in cache per cambi pagina istantanei (<1ms) e indicizzazione Parquet opzionale per CSV ed XML.
-    - **Filtri dinamici**: Filtri adattati al tipo di dato (testo, numeri, date, categorie).
-    - **Aggregazioni**: Raggruppamenti, metriche e calcolo valori distinti.
-    - **Esportazione**: Esportazione dei risultati in CSV o Parquet.
+    - **Filtri dinamici**: Filtri adattati al tipo di dato (testo, numeri, date, booleani, categorie).
+    - **Aggregazioni**: Raggruppamenti, metriche (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `COUNT DISTINCT`) e calcolo valori distinti.
+    - **Esportazione**: Esportazione dei risultati in CSV, Parquet o JSON.
 
     ---
     👈 Per iniziare, seleziona un file o una cartella nella barra laterale.
@@ -182,12 +193,16 @@ def _render_schema_tab(schema):
     st.markdown("#### ℹ️ Colonne e Tipi Rilevati nel Dataset")
     rows = []
     for c in schema.columns:
+        samples_formatted = []
+        for s in c.sample_values[:4]:
+            txt = str(s)
+            samples_formatted.append(txt[:80] + "…" if len(txt) > 80 else txt)
         rows.append({
             "Icona": get_type_icon(c.data_type),
             "Nome Colonna": c.name,
             "Tipo Logico": c.data_type.value.upper(),
             "Tipo Nativo": c.native_type,
-            "Esempi di Valore": ", ".join(str(s) for s in c.sample_values[:4]),
+            "Esempi di Valore": ", ".join(samples_formatted),
         })
     df_schema = pd.DataFrame(rows)
     st.dataframe(df_schema, use_container_width=True, height=500)

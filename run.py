@@ -57,6 +57,12 @@ def main():
         subprocess.run(cmd, check=True)
     except KeyboardInterrupt:
         print("\nApplicazione terminata dall'utente.")
+    except subprocess.CalledProcessError as e:
+        if e.returncode in (-2, 130, 3221225786):
+            print("\nApplicazione terminata dall'utente.")
+        else:
+            print(f"\nErrore durante l'esecuzione (codice {e.returncode}): {e}")
+            sys.exit(1)
     except Exception as e:
         print(f"\nErrore durante l'esecuzione: {e}")
         sys.exit(1)

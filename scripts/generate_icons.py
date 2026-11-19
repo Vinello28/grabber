@@ -2,6 +2,7 @@
 Generates high-resolution application icons for Grabber (.png, .ico, .icns).
 """
 
+import sys
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -59,16 +60,17 @@ def generate_icons():
     img.save(ico_path, format="ICO", sizes=ico_sizes)
     print(f"Generated {ico_path}")
 
-    # Save macOS ICNS (or fallback png)
+    # Save macOS ICNS (prefer multi-size iconutil on macOS before Pillow fallback)
     icns_path = assets_dir / "icon.icns"
-    try:
-        img.save(icns_path, format="ICNS")
-        print(f"Generated {icns_path}")
-    except Exception:
-        # Pillow might not support direct ICNS on all platforms without sips
-        # On macOS, sips or iconutil can convert png to icns
-        print("Creating ICNS via macOS sips/iconutil if available...")
+    if sys.platform == "darwin":
+        print("Creating multi-resolution ICNS via macOS sips/iconutil...")
         _generate_mac_icns(png_path, icns_path)
+    if not icns_path.exists():
+        try:
+            img.save(icns_path, format="ICNS")
+            print(f"Generated {icns_path}")
+        except Exception:
+            _generate_mac_icns(png_path, icns_path)
 
 
 def _generate_mac_icns(png_path: Path, icns_path: Path):

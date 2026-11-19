@@ -10,22 +10,15 @@ echo "============================================================"
 echo "⚡ Avvio di Grabber (macOS / Linux)..."
 echo "============================================================"
 
-# Check if .venv exists
-if [ -d ".venv" ]; then
-    if [ -f ".venv/bin/activate" ]; then
-        source .venv/bin/activate
-    fi
-fi
-
-# Ensure python is available
-if command -v python3 &>/dev/null; then
-    PYTHON_CMD=python3
+if [ -x ".venv/bin/python" ]; then
+    PYTHON_CMD=".venv/bin/python"
+elif command -v python3 &>/dev/null; then
+    PYTHON_CMD="python3"
 elif command -v python &>/dev/null; then
-    PYTHON_CMD=python
+    PYTHON_CMD="python"
 else
     echo "Errore: Python non trovato nel sistema. Installa Python 3.10+."
     exit 1
 fi
 
-# Run launcher
-$PYTHON_CMD run.py
+exec "$PYTHON_CMD" run.py "$@"

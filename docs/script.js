@@ -14,20 +14,37 @@
   const THEME_STORAGE_KEY = 'grabber-theme-preference';
   const themeToggleBtn = document.getElementById('theme-toggle-btn');
 
+  function getStoredTheme() {
+    try {
+      return localStorage.getItem(THEME_STORAGE_KEY);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function setStoredTheme(theme) {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch (_) {
+      // Ignore storage errors in privacy-restricted contexts
+    }
+  }
+
   function getPreferredTheme() {
-    const savedTheme = localStorage.getItem(THEME_STORAGE_KEY);
+    const savedTheme = getStoredTheme();
     if (savedTheme) {
       return savedTheme;
     }
-    // Fallback to system preference (default dark if preferred or unspecified)
     return window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
       ? 'light'
       : 'dark';
   }
 
-  function applyTheme(theme) {
+  function applyTheme(theme, persist = false) {
     document.documentElement.setAttribute('data-theme', theme);
-    localStorage.setItem(THEME_STORAGE_KEY, theme);
+    if (persist) {
+      setStoredTheme(theme);
+    }
 
     if (themeToggleBtn) {
       themeToggleBtn.setAttribute(
@@ -41,23 +58,23 @@
     }
   }
 
-  // Initialize theme immediately
+  // Initialize theme without overwriting explicit preference so OS listener remains active
   const initialTheme = getPreferredTheme();
-  applyTheme(initialTheme);
+  applyTheme(initialTheme, false);
 
   if (themeToggleBtn) {
     themeToggleBtn.addEventListener('click', () => {
       const currentTheme = document.documentElement.getAttribute('data-theme') || 'dark';
       const newTheme = currentTheme === 'dark' ? 'light' : 'dark';
-      applyTheme(newTheme);
+      applyTheme(newTheme, true);
     });
   }
 
   // Listen to OS scheme changes if user hasn't explicitly set preference
   if (window.matchMedia) {
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => {
-      if (!localStorage.getItem(THEME_STORAGE_KEY)) {
-        applyTheme(e.matches ? 'dark' : 'light');
+      if (!getStoredTheme()) {
+        applyTheme(e.matches ? 'dark' : 'light', false);
       }
     });
   }
@@ -93,10 +110,12 @@
   const copyButtons = document.querySelectorAll('.copy-btn, .btn-copy-code');
 
   copyButtons.forEach((btn) => {
+    btn.dataset.originalHtml = btn.innerHTML;
+    let resetTimer = null;
+
     btn.addEventListener('click', async () => {
       let codeToCopy = '';
 
-      // Check if target is explicitly given by data-code or container
       const targetSelector = btn.getAttribute('data-copy-target');
       if (targetSelector) {
         const targetElem = document.querySelector(targetSelector);
@@ -104,10 +123,21 @@
           codeToCopy = targetElem.innerText.trim();
         }
       } else {
-        // Fallback: look for the active terminal panel
-        const activePanel = document.querySelector('.terminal-panel.active code, .terminal-panel.active pre');
+        const activePanel = document.querySelector('.terminal-panel.active');
         if (activePanel) {
-          codeToCopy = activePanel.innerText.trim();
+          const codeEl = activePanel.querySelector('code, pre');
+          if (codeEl) {
+            codeToCopy = codeEl.innerText.trim();
+          } else {
+            const cmdLines = Array.from(activePanel.querySelectorAll('.code-line:not(.code-output)'))
+              .map((line) => {
+                const clone = line.cloneNode(true);
+                clone.querySelectorAll('.code-prompt').forEach((p) => p.remove());
+                return clone.innerText.trim();
+              })
+              .filter(Boolean);
+            codeToCopy = cmdLines.join('\n');
+          }
         }
       }
 
@@ -115,15 +145,18 @@
 
       try {
         await navigator.clipboard.writeText(codeToCopy);
-        const originalText = btn.innerHTML;
         btn.innerHTML = `
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="20 6 9 17 4 12"></polyline>
           </svg>
           <span style="color: #10b981;">Copied!</span>
         `;
-        setTimeout(() => {
-          btn.innerHTML = originalText;
+        if (resetTimer) {
+          clearTimeout(resetTimer);
+        }
+        resetTimer = setTimeout(() => {
+          btn.innerHTML = btn.dataset.originalHtml;
+          resetTimer = null;
         }, 2200);
       } catch (err) {
         console.error('Clipboard copy failed:', err);

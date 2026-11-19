@@ -3,19 +3,30 @@ Automated Build Script for Grabber Desktop Executable.
 Generates icons if missing, executes PyInstaller, and packages output.
 """
 
+from __future__ import annotations
+
 import contextlib
 import os
 import subprocess
 import sys
 from pathlib import Path
 
+from packaging.version import InvalidVersion, Version
 
-def sync_version_from_git_or_env(root_dir: Path):
-    """Sync src/core/version.py from Git tag or environment variable if present."""
-    version = None
-    env_ref = os.environ.get("GITHUB_REF_NAME") or os.environ.get("GITHUB_REF", "")
-    if env_ref:
-        version = env_ref.split("/")[-1].lstrip("v")
+
+def sync_version_from_git_or_env(root_dir: Path) -> None:
+    """Sync src/core/version.py ONLY from a valid semver Git tag or CI tag ref."""
+    version: str | None = None
+    ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+    full_ref = os.environ.get("GITHUB_REF", "")
+    env_ref_name = os.environ.get("GITHUB_REF_NAME", "")
+
+    if ref_type == "tag" or full_ref.startswith("refs/tags/"):
+        raw = env_ref_name or full_ref.split("/")[-1]
+        candidate = raw.lstrip("v")
+        with contextlib.suppress(InvalidVersion):
+            Version(candidate)
+            version = candidate
 
     if not version:
         try:
@@ -27,7 +38,10 @@ def sync_version_from_git_or_env(root_dir: Path):
                 check=False,
             )
             if res.returncode == 0 and res.stdout.strip():
-                version = res.stdout.strip().lstrip("v")
+                candidate = res.stdout.strip().lstrip("v")
+                with contextlib.suppress(InvalidVersion):
+                    Version(candidate)
+                    version = candidate
         except Exception:
             pass
 
@@ -45,24 +59,27 @@ def sync_version_from_git_or_env(root_dir: Path):
             print(f"[VERSION] Versione sincronizzata da Git/CI: {version}")
 
 
-def main():
+def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         with contextlib.suppress(Exception):
             sys.stdout.reconfigure(encoding="utf-8")
 
     root_dir = Path(__file__).resolve().parent
+    regen_icons = "--regen-icons" in sys.argv[1:]
     print("=" * 60)
     print("[BUILD] Compilazione Eseguibile Grabber (PyInstaller)")
     print("=" * 60)
 
-    # Sync version if building in CI or tagged commit
+    # Sync version ONLY if building from a valid release Git tag
     sync_version_from_git_or_env(root_dir)
 
-    # 1. Generate icons
+    # 1. Generate icons only if missing or explicitly requested
+    assets_dir = root_dir / "assets"
+    required_icons = [assets_dir / "icon.png", assets_dir / "icon.ico", assets_dir / "icon.icns"]
     icon_script = root_dir / "scripts" / "generate_icons.py"
-    if icon_script.exists():
+    if icon_script.exists() and (regen_icons or not all(p.exists() for p in required_icons)):
         print("Controllo/Generazione icone applicazione...")
-        subprocess.run([sys.executable, str(icon_script)], check=True)
+        subprocess.run([sys.executable, str(icon_script)], cwd=root_dir, check=True)
 
     # 2. Run PyInstaller
     spec_file = root_dir / "grabber.spec"
@@ -75,7 +92,7 @@ def main():
     ]
 
     print(f"Esecuzione comando: {' '.join(cmd)}")
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, cwd=root_dir, check=True)
 
     dist_dir = root_dir / "dist"
     print("=" * 60)

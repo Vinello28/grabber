@@ -153,25 +153,22 @@ def test_duckdb_engine_drops_stale_view_on_unindexed_xml(tmp_path):
     sample_xml = unindexed_dir / "sample.xml"
     sample_xml.write_text("<DATA><RECORD><ID>1</ID><TXT>test</TXT></RECORD></DATA>", encoding="utf-8")
 
-    engine = DuckDBEngine()
-    # First connect CSV
-    csv_dir = tmp_path / "csv_ds"
-    csv_dir.mkdir()
-    (csv_dir / "test.csv").write_text("ID,NAME\n1,Alice\n", encoding="utf-8")
-    schema_csv = engine.connect_dataset(str(csv_dir))
-    assert schema_csv.file_count > 0
-    assert engine.has_active_view()
-    assert engine.current_sql_source is not None
+    with DuckDBEngine() as engine:
+        # First connect CSV
+        csv_dir = tmp_path / "csv_ds"
+        csv_dir.mkdir()
+        (csv_dir / "test.csv").write_text("ID,NAME\n1,Alice\n", encoding="utf-8")
+        schema_csv = engine.connect_dataset(str(csv_dir))
+        assert schema_csv.file_count > 0
+        assert engine.has_active_view()
+        assert engine.current_sql_source is not None
 
+        # Now connect unindexed XML
+        schema_xml = engine.connect_dataset(str(unindexed_dir))
+        assert schema_xml.source_format == "xml"
+        assert not engine.has_active_view()
+        assert engine.current_sql_source is None
 
-    # Now connect unindexed XML
-    schema_xml = engine.connect_dataset(str(unindexed_dir))
-    assert schema_xml.source_format == "xml"
-    # Verify stale view was dropped so queries don't inadvertently run against previous dataset
-    assert not engine.has_active_view()
-    assert engine.current_sql_source is None
-
-    # ensure_view_exists should raise descriptive RuntimeError
-    with pytest.raises(RuntimeError) as exc_info:
-        engine.ensure_view_exists()
-    assert "XML" in str(exc_info.value)
+        with pytest.raises(RuntimeError) as exc_info:
+            engine.ensure_view_exists()
+        assert "XML" in str(exc_info.value)

@@ -18,6 +18,33 @@ from src.core.models import (
 from src.engine.duckdb_engine import DuckDBEngine
 
 
+def _reset_page_callback() -> None:
+    st.session_state["current_page"] = 1
+    st.session_state["page_num_input"] = 1
+
+
+def _prev_page_callback() -> None:
+    curr = int(st.session_state.get("current_page", 1) or 1)
+    new_p = max(1, curr - 1)
+    st.session_state["current_page"] = new_p
+    st.session_state["page_num_input"] = new_p
+
+
+def _next_page_callback(total_pages: int) -> None:
+    curr = int(st.session_state.get("current_page", 1) or 1)
+    new_p = min(max(1, total_pages), curr + 1)
+    st.session_state["current_page"] = new_p
+    st.session_state["page_num_input"] = new_p
+
+
+def _sync_page_input_callback(total_pages: int) -> None:
+    val = st.session_state.get("page_num_input")
+    if val is not None:
+        clamped = max(1, min(max(1, total_pages), int(val)))
+        st.session_state["current_page"] = clamped
+        st.session_state["page_num_input"] = clamped
+
+
 @st.fragment
 def render_data_viewer(
     schema: DatasetSchema,
@@ -30,33 +57,29 @@ def render_data_viewer(
     filter_groups: list[FilterGroup] | None = None,
     filter_group_logic: BooleanOperator = BooleanOperator.AND,
 ):
-
     """Render interactive data preview table with pagination and sorting."""
     st.markdown("#### 📋 Anteprima Dati")
 
-    # Column selection controls
     all_cols = schema.column_names
     fallback_selected = all_cols[:15] if len(all_cols) > 15 else all_cols
 
-    # Filter cached column selection against current dataset schema
-    saved_cols = st.session_state.get("selected_viewer_cols")
-    if saved_cols is not None:
-        valid_saved = [c for c in saved_cols if c in all_cols]
-        default_selected = valid_saved if valid_saved else fallback_selected
-    else:
-        default_selected = fallback_selected
-
-    # Ensure widget key state contains only valid options for current schema
+    # Filter cached column selection against current dataset schema without conflicting default= args
     if "viewer_cols_multiselect" in st.session_state:
         st.session_state["viewer_cols_multiselect"] = [
             c for c in st.session_state["viewer_cols_multiselect"] if c in all_cols
         ]
+    else:
+        saved_cols = st.session_state.get("selected_viewer_cols")
+        if saved_cols is not None:
+            valid_saved = [c for c in saved_cols if c in all_cols]
+            st.session_state["viewer_cols_multiselect"] = valid_saved if valid_saved else list(fallback_selected)
+        else:
+            st.session_state["viewer_cols_multiselect"] = list(fallback_selected)
 
     with st.expander("👁️ Personalizza Colonne Visibili", expanded=False):
         selected_cols = st.multiselect(
             "Colonne da mostrare (vuoto = tutte le colonne):",
             options=all_cols,
-            default=default_selected,
             key="viewer_cols_multiselect",
         )
         st.session_state["selected_viewer_cols"] = selected_cols
@@ -66,16 +89,20 @@ def render_data_viewer(
 
     # Sorting controls
     sort_options = ["(Nessun ordinamento)"] + all_cols
-    if "sort_col_select" in st.session_state and st.session_state["sort_col_select"] not in sort_options:
+    if "sort_col_select" not in st.session_state or st.session_state["sort_col_select"] not in sort_options:
         st.session_state["sort_col_select"] = "(Nessun ordinamento)"
+    if "sort_dir_radio" not in st.session_state:
+        st.session_state["sort_dir_radio"] = "Crescente (ASC)"
+    if "page_size_select" not in st.session_state:
+        st.session_state["page_size_select"] = 50
 
     col_sort_field, col_sort_dir, col_page_size = st.columns([3, 2, 2])
     with col_sort_field:
         sort_col = st.selectbox(
             "Ordina per:",
             options=sort_options,
-            index=0,
             key="sort_col_select",
+            on_change=_reset_page_callback,
         )
     with col_sort_dir:
         sort_asc = st.radio(
@@ -83,27 +110,26 @@ def render_data_viewer(
             options=["Crescente (ASC)", "Decrescente (DESC)"],
             horizontal=True,
             key="sort_dir_radio",
+            on_change=_reset_page_callback,
         )
     with col_page_size:
         page_size = st.selectbox(
             "Righe per pagina:",
             options=[25, 50, 100, 250, 500],
-            index=1,
             key="page_size_select",
+            on_change=_reset_page_callback,
         )
 
-    # State for current page
-    if "current_page" not in st.session_state:
+    if "current_page" not in st.session_state or st.session_state["current_page"] is None:
         st.session_state["current_page"] = 1
 
-    current_page = st.session_state["current_page"]
+    current_page = max(1, int(st.session_state["current_page"]))
     offset = (current_page - 1) * page_size
 
     order_by = None
     if sort_col != "(Nessun ordinamento)":
         order_by = [(sort_col, "ASC" in sort_asc)]
 
-    # Build query specification
     spec = QuerySpec(
         filters=filters,
         filter_logic=filter_logic,
@@ -159,47 +185,53 @@ def render_data_viewer(
         f"**Pagina:** `{current_page} di {total_pages}`"
     )
 
-    # Render tabular preview (zero-copy Arrow table if available, fallback to df/rows)
-    if result.table is not None and result.table.num_rows > 0:
-        st.dataframe(result.table, use_container_width=True, height=450)
-    elif result.df is not None and not result.df.empty:
-        st.dataframe(result.df, use_container_width=True, height=450)
-    elif result.rows:
-        df = pd.DataFrame(result.rows, columns=result.columns)
-        st.dataframe(df, use_container_width=True, height=450)
+    # Render tabular preview with fallback for exotic Arrow types
+    if result.row_count > 0:
+        if result.table is not None:
+            try:
+                st.dataframe(result.table, use_container_width=True, height=450)
+            except Exception:
+                df_fallback = result.df if result.df is not None else pd.DataFrame(result.rows, columns=result.columns)
+                st.dataframe(df_fallback.astype(str), use_container_width=True, height=450)
+        elif result.df is not None and not result.df.empty:
+            st.dataframe(result.df, use_container_width=True, height=450)
+        elif result.rows:
+            df = pd.DataFrame(result.rows, columns=result.columns)
+            st.dataframe(df, use_container_width=True, height=450)
     else:
         st.warning("Nessun record trovato con i filtri correnti.")
 
-    # Sync page_num_input in session_state with total_pages
-    if "page_num_input" in st.session_state and st.session_state["page_num_input"] > total_pages:
-        st.session_state["page_num_input"] = current_page
+    # Synchronize page_num_input safely before widget instantiation
+    raw_input = st.session_state.get("page_num_input")
+    if raw_input is None or int(raw_input) < 1 or int(raw_input) > total_pages or int(raw_input) != current_page:
+        st.session_state["page_num_input"] = min(current_page, total_pages)
 
-    # Pagination navigation bar
+    # Pagination navigation bar with callbacks (avoids double query per page flip)
     nav_c1, nav_c2, nav_c3, _ = st.columns([1, 1, 2, 2])
     with nav_c1:
-        if st.button("⬅️ Precedente", disabled=(current_page <= 1), use_container_width=True):
-            new_p = max(1, current_page - 1)
-            st.session_state["current_page"] = new_p
-            st.session_state["page_num_input"] = new_p
-            st.rerun(scope="fragment")
+        st.button(
+            "⬅️ Precedente",
+            disabled=(current_page <= 1),
+            use_container_width=True,
+            on_click=_prev_page_callback,
+        )
 
     with nav_c2:
-        if st.button("Successiva ➡️", disabled=(current_page >= total_pages), use_container_width=True):
-            new_p = min(total_pages, current_page + 1)
-            st.session_state["current_page"] = new_p
-            st.session_state["page_num_input"] = new_p
-            st.rerun(scope="fragment")
+        st.button(
+            "Successiva ➡️",
+            disabled=(current_page >= total_pages),
+            use_container_width=True,
+            on_click=_next_page_callback,
+            args=(total_pages,),
+        )
 
     with nav_c3:
-        page_input = st.number_input(
+        st.number_input(
             "Vai a pagina:",
             min_value=1,
             max_value=max(1, total_pages),
-            value=min(current_page, max(1, total_pages)),
             step=1,
             key="page_num_input",
+            on_change=_sync_page_input_callback,
+            args=(total_pages,),
         )
-        if page_input != current_page:
-            st.session_state["current_page"] = page_input
-            st.rerun(scope="fragment")
-

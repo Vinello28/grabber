@@ -65,31 +65,31 @@ def test_heterogeneous_parquet_chunks_query_and_export(tmp_path: Path):
     pq.write_table(pa.Table.from_pandas(df1), file1)
     pq.write_table(pa.Table.from_pandas(df2), file2)
 
-    engine = DuckDBEngine()
-    schema = engine.connect_dataset(str(tmp_path / "*.parquet"))
+    with DuckDBEngine() as engine:
+        schema = engine.connect_dataset(str(tmp_path / "*.parquet"))
 
-    assert "ATTO_CONCESSIONE" in schema.column_names
-    assert "OTHER_FIELD" in schema.column_names
+        assert "ATTO_CONCESSIONE" in schema.column_names
+        assert "OTHER_FIELD" in schema.column_names
 
-    # 1. Execute normal query
-    spec = QuerySpec()
-    res = engine.execute_query(spec)
-    assert res.total_matching_rows == 4
+        # 1. Execute normal query
+        spec = QuerySpec()
+        res = engine.execute_query(spec)
+        assert res.total_matching_rows == 4
 
-    # 2. Export to CSV
-    csv_file = tmp_path / "export.csv"
-    exported_csv = engine.export_query(spec, str(csv_file), export_format="csv")
-    assert exported_csv == 4
-    assert csv_file.exists()
-    content = csv_file.read_text()
-    assert "ATTO_CONCESSIONE" in content
-    assert "OTHER_FIELD" in content
+        # 2. Export to CSV
+        csv_file = tmp_path / "export.csv"
+        exported_csv = engine.export_query(spec, str(csv_file), export_format="csv")
+        assert exported_csv == 4
+        assert csv_file.exists()
+        content = csv_file.read_text()
+        assert "ATTO_CONCESSIONE" in content
+        assert "OTHER_FIELD" in content
 
-    # 3. Export to Parquet
-    pq_out = tmp_path / "export.parquet"
-    exported_pq = engine.export_query(spec, str(pq_out), export_format="parquet")
-    assert exported_pq == 4
-    assert pq_out.exists()
+        # 3. Export to Parquet
+        pq_out = tmp_path / "export.parquet"
+        exported_pq = engine.export_query(spec, str(pq_out), export_format="parquet")
+        assert exported_pq == 4
+        assert pq_out.exists()
 
 
 def test_cached_xml_export_with_atto_concessione(tmp_path: Path):

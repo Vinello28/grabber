@@ -4,9 +4,49 @@ Core domain models for the analytical query engine.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
+
+_NATIVE_NUMERIC_BASE_TYPES: frozenset[str] = frozenset({
+    "TINYINT",
+    "SMALLINT",
+    "INTEGER",
+    "INT",
+    "INT1",
+    "INT2",
+    "INT4",
+    "INT8",
+    "BIGINT",
+    "HUGEINT",
+    "UTINYINT",
+    "USMALLINT",
+    "UINTEGER",
+    "UINT",
+    "UBIGINT",
+    "UHUGEINT",
+    "FLOAT",
+    "FLOAT4",
+    "REAL",
+    "DOUBLE",
+    "FLOAT8",
+    "DECIMAL",
+    "NUMERIC",
+})
+
+
+def _normalize_fp_value(val: Any) -> Any:
+    """Normalize arbitrary Python values into canonical JSON-serializable structures."""
+    if isinstance(val, Enum):
+        return val.value
+    if isinstance(val, set):
+        items = [_normalize_fp_value(x) for x in val]
+        items.sort(key=lambda item: json.dumps(item, sort_keys=True, default=str))
+        return {"__set__": items}
+    if isinstance(val, (list, tuple)):
+        return [_normalize_fp_value(x) for x in val]
+    return val
 
 
 class DataType(str, Enum):
@@ -73,29 +113,20 @@ class ColumnMeta:
         return self.data_type == DataType.NUMERIC
 
     def has_native_numeric_type(self) -> bool:
-        """Return True if column has a native numeric storage type in DuckDB."""
+        """Return True if column has a scalar native numeric storage type in DuckDB."""
         if not self.is_numeric():
             return False
-        nt = (self.native_type or "").upper()
-        if "INTERVAL" in nt:
+        nt = (self.native_type or "").strip().upper()
+        if not nt or "INTERVAL" in nt or nt.endswith("[]"):
             return False
-        numeric_keywords = (
-            "INT",
-            "BIGINT",
-            "SMALLINT",
-            "TINYINT",
-            "HUGEINT",
-            "UBIGINT",
-            "UINTEGER",
-            "USMALLINT",
-            "UTINYINT",
-            "DOUBLE",
-            "FLOAT",
-            "REAL",
-            "DECIMAL",
-            "NUMERIC",
-        )
-        return any(kw in nt for kw in numeric_keywords)
+        if nt.startswith(("STRUCT", "MAP", "LIST", "UNION", "ENUM", "ARRAY")):
+            return False
+        if any(ch in nt for ch in ("[", "{")):
+            return False
+        base = nt.split("(", 1)[0].strip()
+        if "(" in nt and base not in ("DECIMAL", "NUMERIC"):
+            return False
+        return base in _NATIVE_NUMERIC_BASE_TYPES
 
     def is_text(self) -> bool:
         return self.data_type in (DataType.TEXT, DataType.CATEGORICAL)
@@ -184,55 +215,49 @@ class QuerySpec:
             or self.aggregations
         )
 
+    def _filter_fingerprint_payload(self) -> dict[str, Any]:
+        def _rule_payload(f: FilterRule) -> list[Any]:
+            return [
+                f.column,
+                getattr(f.operator, "value", str(f.operator)),
+                _normalize_fp_value(f.value),
+                _normalize_fp_value(f.value_to),
+                f.case_sensitive,
+                getattr(f.term_logic, "value", str(f.term_logic)),
+            ]
+
+        groups_payload: list[Any] | None = None
+        if self.filter_groups:
+            groups_payload = [
+                [
+                    g.id,
+                    getattr(g.logic, "value", str(g.logic)),
+                    [_rule_payload(f) for f in g.rules],
+                ]
+                for g in self.filter_groups
+            ]
+
+        return {
+            "filters": [_rule_payload(f) for f in self.filters],
+            "filter_logic": getattr(self.filter_logic, "value", str(self.filter_logic)),
+            "filter_groups": groups_payload,
+            "filter_group_logic": getattr(self.filter_group_logic, "value", str(self.filter_group_logic)),
+            "global_search": self.global_search,
+            "global_search_logic": getattr(self.global_search_logic, "value", str(self.global_search_logic)),
+            "global_search_columns": list(self.global_search_columns or []),
+            "group_by_columns": list(self.group_by_columns or []),
+            "aggregations": [
+                [a.column, getattr(a.func, "value", str(a.func)), a.alias]
+                for a in (self.aggregations or [])
+            ],
+        }
+
     def get_filter_fingerprint(self) -> str:
         """Deterministic fingerprint representing filter and aggregation constraints.
 
         Excludes offset, limit, order_by, and selected_columns since they do not affect total row count.
         """
-        f_repr = tuple(
-            (
-                f.column,
-                getattr(f.operator, "value", str(f.operator)),
-                str(f.value),
-                str(f.value_to),
-                f.case_sensitive,
-                getattr(f.term_logic, "value", str(f.term_logic)),
-            )
-            for f in self.filters
-        )
-        if self.filter_groups:
-            grp_data = tuple(
-                (
-                    g.id,
-                    getattr(g.logic, "value", str(g.logic)),
-                    tuple(
-                        (
-                            f.column,
-                            getattr(f.operator, "value", str(f.operator)),
-                            str(f.value),
-                            str(f.value_to),
-                            f.case_sensitive,
-                            getattr(f.term_logic, "value", str(f.term_logic)),
-                        )
-                        for f in g.rules
-                    ),
-                )
-                for g in self.filter_groups
-            )
-            fg_logic = getattr(self.filter_group_logic, "value", str(self.filter_group_logic))
-            groups_repr = f"{grp_data}|{fg_logic}"
-        else:
-            groups_repr = "none"
-
-        grp_repr = tuple(self.group_by_columns or [])
-        agg_repr = tuple(
-            (a.column, getattr(a.func, "value", str(a.func)), a.alias)
-            for a in (self.aggregations or [])
-        )
-        gs_cols = tuple(self.global_search_columns or [])
-        f_logic = getattr(self.filter_logic, "value", str(self.filter_logic))
-        gs_logic = getattr(self.global_search_logic, "value", str(self.global_search_logic))
-        return f"{f_repr}|{f_logic}|{groups_repr}|{self.global_search}|{gs_logic}|{gs_cols}|{grp_repr}|{agg_repr}"
+        return json.dumps(self._filter_fingerprint_payload(), sort_keys=True, default=str)
 
     def get_base_query_fingerprint(self) -> str:
         """Deterministic fingerprint representing the base query result set.
@@ -240,10 +265,10 @@ class QuerySpec:
         Includes filters, aggregations, groupings, order_by, and selected_columns,
         strictly excluding limit and offset for pagination cache reuse.
         """
-        filter_fp = self.get_filter_fingerprint()
-        order_repr = tuple(self.order_by or [])
-        cols_repr = tuple(self.selected_columns or [])
-        return f"{filter_fp}|ord:{order_repr}|cols:{cols_repr}"
+        payload = self._filter_fingerprint_payload()
+        payload["order_by"] = [list(item) for item in (self.order_by or [])]
+        payload["selected_columns"] = list(self.selected_columns or [])
+        return json.dumps(payload, sort_keys=True, default=str)
 
 
 @dataclass
@@ -303,8 +328,11 @@ class QueryResult:
     def rows(self) -> list[list[Any]]:
         """Lazy accessor for row lists to maintain full backward compatibility."""
         if self._rows is None:
-            if self.df is not None:
-                self._rows = self.df.values.tolist()
+            if self.table is not None:
+                cols_py = [self.table.column(i).to_pylist() for i in range(self.table.num_columns)]
+                self._rows = [list(r) for r in zip(*cols_py, strict=False)] if cols_py else []
+            elif self._df is not None:
+                self._rows = self._df.values.tolist()
             else:
                 self._rows = []
         return self._rows

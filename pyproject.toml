@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "grabber"
-version = "1.2.0"
+version = "1.5.5"
 description = "Big Data Out-of-Core Analytical Query Engine & GUI"
 readme = "README.md"
 authors = [{ name = "Gabriele Vianello", email = "vianello.tech@gmail.com" }]
@@ -28,15 +28,31 @@ dependencies = [
     "streamlit>=1.37.0",
     "lxml>=5.0.0",
     "psutil>=5.9.0",
+    "certifi",
+    "packaging>=23.0",
+    "typing-extensions>=4.5.0; python_version < '3.11'",
+    "pywebview>=5.3; sys_platform != 'linux'",
 ]
 
 [project.optional-dependencies]
+build = [
+    "pyinstaller>=6.0.0",
+    "pillow>=10.0.0",
+]
 dev = [
     "pytest>=8.0.0",
+    "ruff>=0.6.0",
+    "mypy>=1.10.0",
 ]
 
 [project.scripts]
 grabber = "run:main"
+
+[tool.setuptools]
+py-modules = ["run", "desktop_entrypoint"]
+
+[tool.setuptools.packages.find]
+include = ["src*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
@@ -66,4 +82,3 @@ ignore = [
 
 [tool.mypy]
 ignore_missing_imports = true
-

@@ -49,15 +49,43 @@ def test_clean_csv_uses_parallel_without_fallback(tmp_path: Path):
         lines.append(f"{i},user_{i},{i * 1.5}")
     csv_file.write_text("\n".join(lines), encoding="utf-8")
 
-    engine = DuckDBEngine()
-    schema = engine.connect_dataset(str(csv_file))
-    assert schema.row_count_estimate == 100
-    # Engine's csv_adapter should NOT have fallen back to False
-    assert engine.csv_adapter.parallel is not False
+    with DuckDBEngine() as engine:
+        schema = engine.connect_dataset(str(csv_file))
+        assert schema.row_count_estimate == 100
+        # Engine's csv_adapter should NOT have fallen back to False
+        assert engine.csv_adapter.parallel is not False
 
-    res = engine.execute_query(QuerySpec(limit=10))
-    assert len(res.rows) == 10
-    assert engine.csv_adapter.parallel is not False
+        res = engine.execute_query(QuerySpec(limit=10))
+        assert len(res.rows) == 10
+        assert engine.csv_adapter.parallel is not False
+
+
+def test_synthetic_quoted_newline_and_ragged_csv_fallback(tmp_path: Path):
+    """Verify synthetic CSV with quoted newlines and ragged columns triggers parallel=false or succeeds cleanly."""
+    csv_file = tmp_path / "quoted_multiline.csv"
+    rows = ["id,note,extra\n"]
+    # Create enough rows (> 256KB) so DuckDB parallel CSV reader splits across multiple row-group threads
+    for i in range(5000):
+        if i % 10 == 0:
+            rows.append(f'{i},"line1\nline2",ok\n')
+        elif i % 15 == 0:
+            rows.append(f'{i},"short_row"\n')  # missing trailing column -> exercises null_padding
+        else:
+            rows.append(f'{i},"normal row {i} with padding text to exceed buffer chunk size",val_{i}\n')
+    csv_file.write_text("".join(rows), encoding="utf-8")
+
+    with DuckDBEngine() as engine:
+        schema = engine.connect_dataset(str(csv_file))
+        assert schema.row_count_estimate == 5000
+        res = engine.execute_query(QuerySpec(limit=20, offset=0))
+        assert res.row_count == 20
+        assert res.total_matching_rows == 5000
+
+        # Switching to clean CSV must reset parallel to None
+        clean_csv = tmp_path / "clean_after_multiline.csv"
+        clean_csv.write_text("a,b\n1,hello\n2,world\n", encoding="utf-8")
+        engine.connect_dataset(str(clean_csv))
+        assert engine.csv_adapter.parallel is None
 
 
 def test_fallback_csv_to_sequential_helper(tmp_path: Path):

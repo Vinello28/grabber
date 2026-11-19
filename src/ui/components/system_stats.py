@@ -3,6 +3,8 @@ System stats UI component.
 Displays live RAM, CPU, threads, and memory limit in the Streamlit sidebar.
 """
 
+from __future__ import annotations
+
 import streamlit as st
 
 from src.engine.resource_monitor import ResourceMonitor
@@ -11,7 +13,7 @@ SYSTEM_STATS_REFRESH_SECONDS = 5
 
 
 @st.fragment(run_every=SYSTEM_STATS_REFRESH_SECONDS)
-def render_system_stats():
+def render_system_stats(memory_limit: str | None = None):
     """Render hardware resource monitor, refreshing itself every few seconds.
 
     Being a fragment, only this panel reruns on the timer (not the whole script). It must be
@@ -19,6 +21,7 @@ def render_system_stats():
     replaces its own content on rerun, but would append to an externally-created container.
     """
     stats = ResourceMonitor.get_system_stats()
+    active_limit = memory_limit or ResourceMonitor.calculate_safe_memory_limit()
 
     st.markdown("### 🖥️ Risorse di Sistema")
     c1, c2 = st.columns(2)
@@ -29,5 +32,5 @@ def render_system_stats():
         st.metric("RAM Libera", f"{stats['available_ram_gb']} GB")
         st.metric("CPU Utilizzo", f"{stats['cpu_percent']}%")
 
-    st.caption(f"Limite memoria motore: **{ResourceMonitor.calculate_safe_memory_limit()}**")
+    st.caption(f"Limite memoria motore: **{active_limit}**")
     st.divider()

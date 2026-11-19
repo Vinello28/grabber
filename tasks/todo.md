@@ -1047,4 +1047,40 @@ L'obiettivo è:
   - Linter Ruff: **0 errori** (`All checks passed!`).
   - Type checking MyPy: **0 errori** su tutti i 54 moduli analizzati (`Success: no issues found in 54 source files`).
 
+---
+
+## Task 39: Audit Completo Applicazione Analitica & Remediation 4 Fasi
+
+- [x] **Fase 0 — Ambiente & Ricognizione DuckDB 2.0**:
+  - [x] Creato `.venv` Python 3.12 (`cpython-3.12.15`) e installate tutte le dipendenze runtime/dev/build (`duckdb==2.0.0`, `pyarrow==26.0.1`, `streamlit==1.67.0`, `pywebview==6.2.1`, `pyinstaller==6.22.3`, `ruff`, `mypy`, `pytest`).
+  - [x] Verificato comportamento DuckDB 2.0 (`ResourceInUseException` dopo `.fetchone()` non consumato prima di `.sql()`, visibilità `TEMP TABLE` solo sulla connessione proprietaria, escaping metacaratteri glob `[`/`?`/`*` nei path).
+- [x] **Fase 1 — Core Models, Paths, Resource Monitor & QueryBuilder**:
+  - [x] `src/core/models.py`: esclusione tipi compositi in `ColumnMeta.has_native_numeric_type()`, fingerprint JSON canonico in `QuerySpec` (`None` vs `"None"` distinti), estrazione diretta PyArrow in `QueryResult.rows`.
+  - [x] `src/core/paths.py`: `expanduser()` su `GRABBER_CACHE_DIR` e `clear_cache(preserve_spill_dirs=...)` selettivo (preserva `server.log` e directory di spill attive, restituisce byte effettivamente liberati).
+  - [x] `src/engine/resource_monitor.py`: priming `psutil.cpu_percent(interval=None)` con processo in cache e calcolo memoria sicuro scalato in MB (floor `512MB`, cap `80%` RAM).
+  - [x] `src/engine/query_builder.py`: whitelist `BooleanOperator`, escaping `LIKE` (`ESCAPE '\'`), De Morgan su `NOT_CONTAINS` multi-termine, `global_search` cross-column con `AND` e fallback numerico, fallback `spec.filters` quando `filter_groups` è vuoto, fix `IN_LIST`/`NOT_IN_LIST` summary (`f.value`), gestione nativa `DATE`/`BOOLEAN`/`BIGINT` a 64 bit, validazione RE2 (no lookaround/backreference) + flag `'i'`, esportazione `FORMAT CSV` esplicita e aggregazioni numeriche native senza `ROUND(..., 2)`.
+- [x] **Fase 2 — Adapters (`type_utils`, `detector`, `parquet`, `csv`, `xml` Opzione B) & `DuckDBEngine`**:
+  - [x] `src/adapters/type_utils.py`: helper condivisi per classificazione tipi, campionamento safe su tipi nested Arrow, escaping SQL/path DuckDB e chiave cache SHA-256 (`path + st_size + st_mtime_ns`).
+  - [x] `src/adapters/detector.py`: priorità `parquet > csv > xml > txt`, scansione ricorsiva se root contiene solo `.txt` (evita che `README.txt` oscuri dataset in sottocartelle), pruning `.cache`/`__MACOSX`/file nascosti, resilienza su symlink rotti e cache `OrderedDict` basata su `mtime` delle sottocartelle.
+  - [x] `src/adapters/parquet_adapter.py` & `src/adapters/csv_adapter.py`: rilevamento encoding/delimitatore/decimali europei/leading-zero `VARCHAR`, `sample_size=100000`, fallback su cache Parquet corrotta e `.sql(...).to_arrow_table()` zero-copy.
+  - [x] `src/adapters/xml_adapter.py` (Opzione B): `iterparse` hardened (no XXE/network/DTD), guardia nodi commento/PI (`isinstance(tag, str)`), propagazione `XMLSyntaxError`/`EOFError`, fix `sub_tag not in row`, conservazione importi `0.0` e negativi, decimali con virgola, rilevamento/iterazione O(1) con wrapper annidati, `mp_context="spawn"`, scritture atomiche `.parquet.tmp` + `manifest.json`, `FILE_SOURCE` relativo e stima righe accurata su byte reali.
+  - [x] `src/engine/duckdb_engine.py`: `RLock` thread-safe, `atexit` spill cleanup, `_fetch_one` via `.fetchall()`, zero-copy `_sql_to_arrow`, flag `_active_query_is_materialized` (fix C1 cache filtrata stantia su query non filtrate), paginazione deterministica (`__grabber_row_idx_9f3a`), `use_cache: bool`, invalidazione/fallback su file modificati o cache rimossa, `index_csv_dataset` / `index_xml_dataset` atomici con refresh metadati schema.
+- [x] **Fase 3 — Updater, File Picker, Entrypoints & UI Components**:
+  - [x] `src/core/updater.py` & `src/ui/components/update_checker.py`: match asset OS con word boundary (`darwin` vs `win`), sanificazione path traversal, allowlist HTTPS GitHub, timeout socket, check troncamento `Content-Length` e fragment `@st.fragment`.
+  - [x] `src/ui/file_picker.py`, `desktop_entrypoint.py`, `run.py`: dialoghi file/cartella out-of-process su `osascript`/`zenity`/`kdialog` o subprocess `--pick-folder`/`--pick-file`, terminazione affidabile server figlio + discendenti (`stdin` pipe + `--watch-stdin` + `psutil`), rimozione `SO_REUSEADDR` su port probe, chiusura finestra pywebview e mantenimento di `server.enableCORS=False` / `server.enableXsrfProtection=False`.
+  - [x] UI (`state_manager.py`, `filter_battery.py`, `dataset_selector.py`, `data_viewer.py`, `aggregations.py`, `export_panel.py`, `system_stats.py`, `cache_controls.py`, `app.py`): fix callback `"🧹 Rimuovi Tutti"`, `key="dataset_path_input"` per cambio dataset stabile A -> B, filtri `DATE`/`BOOLEAN`, paginazione senza doppie query, tab Distinct con `filter_groups`, metriche `AVG`/`MIN`/`MAX` e `_unique_alias`, export su cartella `Downloads` con guardia sovrascrittura e stale-fingerprint warning.
+- [x] **Fase 4 — Packaging, CI/CD, Docs & Test Suite**:
+  - [x] Aggiornati `build_executable.py`, `scripts/generate_icons.py`, `grabber.spec`, `pyproject.toml`, `requirements.txt`, `run.sh`, `run.bat`, `scripts/benchmark_perf_and_ram.py`, `.github/workflows/ci.yml`, `.github/workflows/build_releases.yml`, `docs/`, `README.md`.
+  - [x] Aggiunta suite di regressione completa [`tests/test_comprehensive_audit_fixes.py`](tests/test_comprehensive_audit_fixes.py) e aggiornati i test preesistenti allineati alle nuove garanzie semantiche.
+- [x] **Build & Verifica Finale Bundle Desktop macOS**:
+  - [x] Ricompilato [`dist/Grabber.app`](dist/Grabber.app) (**257 MB**) via `.venv/bin/python build_executable.py` con `src/core/version.py` invariato a `1.5.5`.
+  - [x] Collaudo live binario `--serve` su porte `8547` e `8548`: `GET /_stcore/health` (`200 'ok'`), `GET /` (`200`, `7863` byte), asset `/static/...` (`200`), handshake WebSocket `/_stcore/stream` (`101 Switching Protocols`) + invio `BackMsg.rerun_script` con ricezione `2978` byte di delta UI (`Grabber`, `Selezione Dataset`) senza alcun `ModuleNotFoundError`/`Traceback` e 0 processi residui dopo l'arresto.
+
+### Review (Task 39)
+- **Pytest**: `148 passed, 13 skipped in 3.08s` (0 fallimenti; i 13 skipped dipendono da dataset locali opzionali non inclusi nel repository).
+- **Ruff**: `All checks passed!` (0 errori).
+- **MyPy**: `Success: no issues found in 33 source files` (`src`, `desktop_entrypoint.py`, `run.py`, `build_executable.py`).
+- **PyInstaller Bundle**: `dist/Grabber.app` `257M` (build exit `0`, smoke test HTTP + WebSocket `BackMsg` superato con 0 processi residui).
+
+
 

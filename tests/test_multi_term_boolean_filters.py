@@ -69,6 +69,7 @@ class TestQueryBuilderMultiTermAndBooleanLogic:
         assert "LOWER(CAST(\"descrizione\" AS VARCHAR)) LIKE '%software%'" in where
 
     def test_not_contains_multi_term_and_logic(self):
+        # NOT_CONTAINS with AND means "exclude only when ALL terms appear" -> De Morgan: NOT A OR NOT B
         rule = FilterRule(
             column="tag",
             operator=FilterOperator.NOT_CONTAINS,
@@ -79,7 +80,21 @@ class TestQueryBuilderMultiTermAndBooleanLogic:
         where = QueryBuilder.build_where_clause(spec)
         assert "NOT LIKE '%bozza%'" in where
         assert "NOT LIKE '%test%'" in where
-        assert "AND" in where
+        assert " OR " in where
+
+    def test_not_contains_multi_term_or_logic(self):
+        # NOT_CONTAINS with OR (UI default) means "exclude if ANY term appears" -> De Morgan: NOT A AND NOT B
+        rule = FilterRule(
+            column="tag",
+            operator=FilterOperator.NOT_CONTAINS,
+            value="bozza, test",
+            term_logic=BooleanOperator.OR,
+        )
+        spec = QuerySpec(filters=[rule])
+        where = QueryBuilder.build_where_clause(spec)
+        assert "NOT LIKE '%bozza%'" in where
+        assert "NOT LIKE '%test%'" in where
+        assert " AND " in where
 
     def test_filter_battery_combination_or(self):
         rule1 = FilterRule(column="regione", operator=FilterOperator.EQUALS, value="Veneto")
@@ -227,5 +242,33 @@ class TestDuckDBEngineMultiTermExecution:
         )
         res_filter_and = engine.execute_query(spec_filter_and)
         assert res_filter_and.total_matching_rows == 0
+
+        # 6. Multi-term NOT_CONTAINS with OR excludes rows matching EITHER Roma or Milano (leaves Napoli, Torino)
+        spec_not_or = QuerySpec(
+            filters=[
+                FilterRule(
+                    column="città",
+                    operator=FilterOperator.NOT_CONTAINS,
+                    value="Roma, Milano",
+                    term_logic=BooleanOperator.OR,
+                )
+            ]
+        )
+        res_not_or = engine.execute_query(spec_not_or)
+        assert {row[0] for row in res_not_or.rows} == {3, 4}
+
+        # 7. Multi-term NOT_CONTAINS with AND excludes only rows containing BOTH Roma and Centro (leaves 2, 3, 4)
+        spec_not_and = QuerySpec(
+            filters=[
+                FilterRule(
+                    column="città",
+                    operator=FilterOperator.NOT_CONTAINS,
+                    value="Roma, Centro",
+                    term_logic=BooleanOperator.AND,
+                )
+            ]
+        )
+        res_not_and = engine.execute_query(spec_not_and)
+        assert {row[0] for row in res_not_and.rows} == {2, 3, 4}
 
         engine.close()

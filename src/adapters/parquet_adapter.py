@@ -5,11 +5,18 @@ Supports single files, lists of files, and partitioned directories.
 
 from __future__ import annotations
 
+import glob
 import os
 from typing import Any
 
 import duckdb
 
+from src.adapters.type_utils import (
+    classify_duckdb_type,
+    escape_duckdb_file_expr,
+    extract_sample_values,
+    safe_commonpath,
+)
 from src.core.interfaces import IDatasetAdapter
 from src.core.models import ColumnMeta, DatasetSchema, DataType
 
@@ -26,14 +33,14 @@ class ParquetAdapter(IDatasetAdapter):
 
     def build_sql_source(self, path_or_files: Any) -> str:
         if isinstance(path_or_files, list):
-            file_paths = [p.replace("'", "''") for p in path_or_files]
+            file_paths = [escape_duckdb_file_expr(p) for p in path_or_files]
             if len(file_paths) == 1:
                 files_expr = f"'{file_paths[0]}'"
             else:
                 formatted_list = ", ".join(f"'{p}'" for p in file_paths)
                 files_expr = f"[{formatted_list}]"
         else:
-            escaped_path = str(path_or_files).replace("'", "''")
+            escaped_path = escape_duckdb_file_expr(str(path_or_files))
             files_expr = f"'{escaped_path}'"
 
         return f"read_parquet({files_expr}, union_by_name=true)"
@@ -44,18 +51,26 @@ class ParquetAdapter(IDatasetAdapter):
                 raise ValueError("Nessun file fornito per l'ispezione dello schema.")
             sample_file = path_or_files[0]
             file_count = len(path_or_files)
-            total_size = sum(os.path.getsize(f) for f in path_or_files)
-            source_path = os.path.commonpath(path_or_files) if file_count > 1 else sample_file
+            total_size = 0
+            for f in path_or_files:
+                if os.path.exists(f):
+                    total_size += os.path.getsize(f)
+            source_path = safe_commonpath(path_or_files, sample_file)
         else:
-            sample_file = path_or_files
-            file_count = 1
-            total_size = os.path.getsize(sample_file)
+            sample_file = str(path_or_files)
+            if os.path.exists(sample_file):
+                file_count = 1
+                total_size = os.path.getsize(sample_file)
+            else:
+                matched = [f for f in glob.glob(sample_file, recursive=True) if os.path.isfile(f)]
+                file_count = max(1, len(matched))
+                total_size = sum(os.path.getsize(f) for f in matched)
             source_path = sample_file
 
         sql_source = self.build_sql_source(path_or_files)
 
         describe_rows = duckdb_conn.execute(f"DESCRIBE SELECT * FROM {sql_source} LIMIT 10").fetchall()
-        sample_table = duckdb_conn.execute(f"SELECT * FROM {sql_source} LIMIT 1000").to_arrow_table()
+        sample_table = duckdb_conn.sql(f"SELECT * FROM {sql_source} LIMIT 1000").to_arrow_table()
 
         columns: list[ColumnMeta] = []
         for row in describe_rows:
@@ -64,12 +79,7 @@ class ParquetAdapter(IDatasetAdapter):
 
             sample_chunk = sample_table.column(col_name) if col_name in sample_table.column_names else None
             data_type = self._classify_type(native_type, sample_chunk)
-
-            sample_vals = []
-            if sample_chunk is not None:
-                non_null = sample_chunk.drop_null()
-                if len(non_null) > 0:
-                    sample_vals = non_null.unique()[:5].to_pylist()
+            sample_vals = extract_sample_values(sample_chunk, max_items=5)
 
             col_meta = ColumnMeta(
                 name=col_name,
@@ -89,19 +99,4 @@ class ParquetAdapter(IDatasetAdapter):
         )
 
     def _classify_type(self, native_type: str, sample_chunk: Any | None) -> DataType:
-        is_interval = "INTERVAL" in native_type
-        if not is_interval and any(t in native_type for t in ["INT", "BIGINT", "DOUBLE", "FLOAT", "DECIMAL", "HUGEINT", "TINYINT", "SMALLINT", "UBIGINT", "UINTEGER", "USMALLINT", "UTINYINT", "REAL", "NUMERIC"]):
-            return DataType.NUMERIC
-        elif any(t in native_type for t in ["DATE", "TIME", "TIMESTAMP"]):
-            return DataType.DATE
-        elif "BOOL" in native_type:
-            return DataType.BOOLEAN
-        elif "VARCHAR" in native_type or "TEXT" in native_type:
-            if sample_chunk is not None and len(sample_chunk) > 0:
-                unique_vals = sample_chunk.drop_null().unique()
-                unique_count = len(unique_vals)
-                total_count = len(sample_chunk)
-                if 1 < unique_count <= 30 and (unique_count / total_count) < 0.2:
-                    return DataType.CATEGORICAL
-            return DataType.TEXT
-        return DataType.TEXT
+        return classify_duckdb_type(native_type, sample_chunk)

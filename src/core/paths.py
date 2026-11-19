@@ -23,7 +23,7 @@ def get_app_cache_dir() -> Path:
     """
     override = os.getenv("GRABBER_CACHE_DIR")
     if override:
-        path = Path(override).resolve()
+        path = Path(override).expanduser().resolve()
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -93,20 +93,56 @@ def format_bytes(size_bytes: int) -> str:
     return f"{size:.1f} {units[i]}"
 
 
-def clear_cache() -> int:
-    """Remove all cached Parquet files and spillover temp files.
+def _dir_size_bytes(directory: Path) -> int:
+    if not directory.exists():
+        return 0
+    total = 0
+    for root, _, files in os.walk(directory):
+        for f in files:
+            fp = os.path.join(root, f)
+            with contextlib.suppress(OSError):
+                total += os.path.getsize(fp)
+    return total
 
-    Returns the number of bytes freed.
+
+def clear_cache(preserve_spill_dirs: set[Path] | None = None) -> int:
+    """Remove cached Parquet files and non-active spillover temp files.
+
+    Preserves the resolved cache directory itself, active engine spill directories,
+    and desktop runtime logs (e.g. ``server.log``). Returns the actual bytes freed.
     """
-    freed = get_cache_size_bytes()
     cache_dir = get_app_cache_dir()
-    if cache_dir.exists():
-        for item in cache_dir.iterdir():
+    before_bytes = _dir_size_bytes(cache_dir)
+
+    preserved_resolved: set[Path] = set()
+    if preserve_spill_dirs:
+        for p in preserve_spill_dirs:
+            with contextlib.suppress(OSError):
+                preserved_resolved.add(Path(p).resolve())
+
+    pq_dir = cache_dir / "parquet_cache"
+    if pq_dir.exists():
+        for item in pq_dir.iterdir():
             with contextlib.suppress(OSError):
                 if item.is_dir():
                     shutil.rmtree(item, ignore_errors=True)
                 else:
                     item.unlink(missing_ok=True)
-    get_parquet_cache_dir().mkdir(parents=True, exist_ok=True)
-    get_spill_dir().mkdir(parents=True, exist_ok=True)
-    return freed
+    pq_dir.mkdir(parents=True, exist_ok=True)
+
+    spill_dir = cache_dir / "duckdb_spill"
+    current_pid_prefix = f"session_{os.getpid()}_"
+    if spill_dir.exists():
+        for item in spill_dir.iterdir():
+            with contextlib.suppress(OSError):
+                item_resolved = item.resolve()
+                if item_resolved in preserved_resolved or item.name.startswith(current_pid_prefix):
+                    continue
+                if item.is_dir():
+                    shutil.rmtree(item, ignore_errors=True)
+                else:
+                    item.unlink(missing_ok=True)
+    spill_dir.mkdir(parents=True, exist_ok=True)
+
+    after_bytes = _dir_size_bytes(cache_dir)
+    return max(0, before_bytes - after_bytes)

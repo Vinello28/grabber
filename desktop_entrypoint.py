@@ -40,6 +40,9 @@ bootstrap = _BootstrapProxy()
 APP_TITLE = "Grabber"
 SERVER_FLAG = "--serve"
 PARENT_PID_FLAG = "--parent-pid"
+WATCH_STDIN_FLAG = "--watch-stdin"
+PICK_FOLDER_FLAG = "--pick-folder"
+PICK_FILE_FLAG = "--pick-file"
 STARTUP_TIMEOUT_SECONDS = 60.0
 
 _PAGE_STYLE = (
@@ -57,7 +60,6 @@ ERROR_HTML = (
 def get_base_dir() -> Path:
     """Return base directory whether running from source or PyInstaller bundle."""
     if getattr(sys, "frozen", False):
-        # Running as PyInstaller frozen executable
         meipass = getattr(sys, "_MEIPASS", None)
         if meipass:
             return Path(meipass)
@@ -65,11 +67,9 @@ def get_base_dir() -> Path:
 
 
 def is_port_available(port: int, host: str = "127.0.0.1") -> bool:
-    """Check if a TCP port is available on the specified host."""
+    """Check if a TCP port is available on the specified host without SO_REUSEADDR false positives."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        if sys.platform != "win32":
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((host, port))
         return True
     except OSError:
@@ -104,7 +104,6 @@ def wait_until_healthy(
     health_url = f"http://{host}:{port}/_stcore/health"
     start_time = time.time()
 
-    # Create proxy-free opener to bypass corporate proxies and VPN loopback interceptors
     proxy_handler = urllib.request.ProxyHandler({})
     opener = urllib.request.build_opener(proxy_handler)
 
@@ -129,10 +128,12 @@ def launch_browser_when_ready(
     port: int,
     timeout_seconds: float = 15.0,
     poll_interval: float = 0.15,
+    is_alive: Callable[[], bool] | None = None,
 ) -> bool:
-    """Poll the server health endpoint and open the browser once ready."""
-    ready = wait_until_healthy(host, port, timeout_seconds, poll_interval)
-    # Fallback: if healthcheck polling timed out, attempt to open browser anyway
+    """Poll the server health endpoint and open the browser once ready (unless server already died)."""
+    ready = wait_until_healthy(host, port, timeout_seconds, poll_interval, is_alive=is_alive)
+    if not ready and is_alive is not None and not is_alive():
+        return False
     webbrowser.open(f"http://{host}:{port}")
     return ready
 
@@ -157,43 +158,96 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument(SERVER_FLAG, dest="serve_port", type=int, default=None)
     parser.add_argument(PARENT_PID_FLAG, dest="parent_pid", type=int, default=None)
+    parser.add_argument(WATCH_STDIN_FLAG, dest="watch_stdin", action="store_true")
+    parser.add_argument(PICK_FOLDER_FLAG, dest="pick_folder", type=str, default=None)
+    parser.add_argument(PICK_FILE_FLAG, dest="pick_file", type=str, default=None)
     args, _ = parser.parse_known_args(argv)
     return args
 
 
-def build_server_cmd(port: int, parent_pid: int | None = None) -> list[str]:
+def build_server_cmd(
+    port: int,
+    parent_pid: int | None = None,
+    watch_stdin: bool = False,
+) -> list[str]:
     """Command that re-runs this entrypoint as the headless Streamlit server."""
     cmd = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, str(Path(__file__).resolve())]
     cmd += [SERVER_FLAG, str(port)]
     if parent_pid is not None:
         cmd += [PARENT_PID_FLAG, str(parent_pid)]
+    if watch_stdin:
+        cmd.append(WATCH_STDIN_FLAG)
     return cmd
 
 
 def _prepare_sys_path() -> Path:
     base_dir = get_base_dir()
-    # Ensure src is in sys.path
     if str(base_dir) not in sys.path:
         sys.path.insert(0, str(base_dir))
     return base_dir
+
+
+def _terminate_own_descendants() -> None:
+    """Best-effort cleanup of worker children (e.g. ProcessPoolExecutor) before server exit."""
+    with contextlib.suppress(Exception):
+        import psutil
+
+        me = psutil.Process(os.getpid())
+        for child in me.children(recursive=True):
+            with contextlib.suppress(psutil.Error):
+                child.kill()
+
+
+def _shutdown_self() -> None:
+    _terminate_own_descendants()
+    with contextlib.suppress(Exception):
+        os.kill(os.getpid(), signal.SIGTERM)
+    time.sleep(3.0)
+    _terminate_own_descendants()
+    os._exit(1)
 
 
 def _watch_parent(parent_pid: int, interval: float = 2.0) -> None:
     """Shut this server down when the GUI process dies without cleaning up (crash, kill -9)."""
     import psutil
 
-    while psutil.pid_exists(parent_pid):
+    parent_create_time: float | None = None
+    with contextlib.suppress(psutil.Error):
+        parent_proc = psutil.Process(parent_pid)
+        parent_create_time = parent_proc.create_time()
+
+    while True:
+        try:
+            if not psutil.pid_exists(parent_pid):
+                break
+            p = psutil.Process(parent_pid)
+            if p.status() == psutil.STATUS_ZOMBIE:
+                break
+            if parent_create_time is not None and abs(p.create_time() - parent_create_time) > 1.0:
+                break
+        except psutil.Error:
+            break
         time.sleep(interval)
-    os.kill(os.getpid(), signal.SIGTERM)
+    _shutdown_self()
 
 
-def run_server(port: int, parent_pid: int | None = None) -> None:
+def _watch_stdin_eof() -> None:
+    """Block until parent stdin pipe closes (immune to PID reuse and zombies), then exit."""
+    with contextlib.suppress(Exception):
+        while sys.stdin and sys.stdin.read(1):
+            pass
+    _shutdown_self()
+
+
+def run_server(port: int, parent_pid: int | None = None, watch_stdin: bool = False) -> None:
     """Run the Streamlit server in this process (blocks until it is stopped)."""
     base_dir = _prepare_sys_path()
     app_path = base_dir / "src" / "ui" / "app.py"
     flag_options = build_flag_options(port=port, host="127.0.0.1")
 
-    if parent_pid is not None:
+    if watch_stdin:
+        threading.Thread(target=_watch_stdin_eof, daemon=True).start()
+    elif parent_pid is not None:
         threading.Thread(target=_watch_parent, args=(parent_pid,), daemon=True).start()
 
     try:
@@ -218,6 +272,31 @@ def run_server(port: int, parent_pid: int | None = None) -> None:
         raise
 
 
+def _run_picker_helper(mode: str, title: str) -> None:
+    """Run native tkinter file/folder dialog on main thread of short-lived helper subprocess."""
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    with contextlib.suppress(Exception):
+        root.attributes("-topmost", True)
+    if mode == "folder":
+        selected = filedialog.askdirectory(title=title)
+    else:
+        selected = filedialog.askopenfilename(
+            title=title,
+            filetypes=[
+                ("Dataset Files (*.csv, *.parquet, *.xml)", "*.csv *.tsv *.txt *.parquet *.pq *.xml"),
+                ("Tutti i file", "*.*"),
+            ],
+        )
+    root.destroy()
+    if selected:
+        sys.stdout.write(str(Path(selected).resolve()))
+        sys.stdout.flush()
+
+
 def _server_log_path() -> Path | None:
     with contextlib.suppress(Exception):
         from src.core.paths import get_app_cache_dir
@@ -236,10 +315,12 @@ def start_server_process(port: int) -> tuple[subprocess.Popen[bytes], Path | Non
     kwargs: dict[str, Any] = {}
     if sys.platform == "win32":
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    if getattr(sys, "frozen", False):
+        kwargs["cwd"] = str(Path.home())
     try:
         proc = subprocess.Popen(
-            build_server_cmd(port, parent_pid=os.getpid()),
-            stdin=subprocess.DEVNULL,
+            build_server_cmd(port, parent_pid=os.getpid(), watch_stdin=True),
+            stdin=subprocess.PIPE,
             stdout=log_file,
             stderr=subprocess.STDOUT,
             **kwargs,
@@ -251,13 +332,32 @@ def start_server_process(port: int) -> tuple[subprocess.Popen[bytes], Path | Non
 
 
 def stop_server_process(proc: subprocess.Popen[bytes], timeout: float = 10.0) -> None:
-    """Terminate the server child gracefully, killing it if it does not exit in time."""
+    """Terminate the server child and all its worker descendants cleanly."""
+    with contextlib.suppress(Exception):
+        stdin = getattr(proc, "stdin", None)
+        if stdin is not None:
+            stdin.close()
     if proc.poll() is not None:
         return
+
+    descendants: list[Any] = []
+    with contextlib.suppress(Exception):
+        import psutil
+
+        descendants = psutil.Process(proc.pid).children(recursive=True)
+
+    for child in descendants:
+        with contextlib.suppress(Exception):
+            child.terminate()
+
     proc.terminate()
     try:
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
+        for child in descendants:
+            with contextlib.suppress(Exception):
+                if child.is_running():
+                    child.kill()
         proc.kill()
         proc.wait()
 
@@ -272,14 +372,28 @@ def run_native_window(host: str, port: int, proc: subprocess.Popen[bytes], log_p
     except Exception:
         return False
 
-    webview.settings["ALLOW_DOWNLOADS"] = True  # st.download_button / exports
+    webview.settings["ALLOW_DOWNLOADS"] = True
+    webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
     window = webview.create_window(APP_TITLE, html=SPLASH_HTML, width=1440, height=900, min_size=(960, 640))
+    closing = threading.Event()
+    if window is not None and hasattr(window, "events"):
+        with contextlib.suppress(Exception):
+            window.events.closing += lambda: closing.set()
 
     def show_app() -> None:
-        if window is not None:
-            if wait_until_healthy(host, port, STARTUP_TIMEOUT_SECONDS, is_alive=lambda: proc.poll() is None):
-                window.load_url(f"http://{host}:{port}")
-            else:
+        if window is None or closing.is_set():
+            return
+        if wait_until_healthy(
+            host,
+            port,
+            STARTUP_TIMEOUT_SECONDS,
+            is_alive=lambda: (not closing.is_set()) and proc.poll() is None,
+        ):
+            if not closing.is_set():
+                with contextlib.suppress(Exception):
+                    window.load_url(f"http://{host}:{port}")
+        elif not closing.is_set():
+            with contextlib.suppress(Exception):
                 window.load_html(ERROR_HTML.replace("__LOG__", html.escape(str(log_path or "n/d"))))
 
     try:
@@ -297,7 +411,16 @@ def run_desktop() -> None:
     proc, log_path = start_server_process(port)
     try:
         if not run_native_window(host, port, proc, log_path):
-            launch_browser_when_ready(host, port)
+            has_poll = hasattr(proc, "poll")
+            if has_poll:
+                launch_browser_when_ready(
+                    host,
+                    port,
+                    timeout_seconds=STARTUP_TIMEOUT_SECONDS,
+                    is_alive=lambda: proc.poll() is None,
+                )
+            else:
+                launch_browser_when_ready(host, port)
             proc.wait()
     except KeyboardInterrupt:
         pass
@@ -307,13 +430,21 @@ def run_desktop() -> None:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
-    if args.serve_port is not None:
-        run_server(args.serve_port, args.parent_pid)
+    if args.pick_folder is not None:
+        _run_picker_helper("folder", args.pick_folder)
+    elif args.pick_file is not None:
+        _run_picker_helper("file", args.pick_file)
+    elif args.serve_port is not None:
+        if args.watch_stdin:
+            run_server(args.serve_port, args.parent_pid, watch_stdin=True)
+        else:
+            run_server(args.serve_port, args.parent_pid)
     else:
         run_desktop()
 
 
 if __name__ == "__main__":
     import multiprocessing
+
     multiprocessing.freeze_support()
     main()
