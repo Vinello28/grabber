@@ -5,6 +5,12 @@ Enables ad-hoc multi-column grouping, distinct counts, and metric summarization.
 
 from __future__ import annotations
 
+import csv
+import io
+import json
+from dataclasses import replace
+from pathlib import Path
+
 import pandas as pd
 import streamlit as st
 
@@ -18,6 +24,7 @@ from src.core.models import (
     QuerySpec,
 )
 from src.engine.duckdb_engine import DuckDBEngine
+from src.ui.state_manager import render_data_integrity_notices
 
 
 def _unique_alias(base: str, used: set[str]) -> str:
@@ -28,6 +35,16 @@ def _unique_alias(base: str, used: set[str]) -> str:
         idx += 1
     used.add(candidate)
     return candidate
+
+
+def _df_to_stata_safe_csv(df: pd.DataFrame) -> bytes:
+    """Serialize a DataFrame to CSV quoting string values (preserving leading zeros like '0012')."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, quoting=csv.QUOTE_NONNUMERIC, lineterminator="\n")
+    writer.writerow([str(c) for c in df.columns])
+    for row in df.itertuples(index=False, name=None):
+        writer.writerow(["" if pd.isna(v) else v for v in row])
+    return buf.getvalue().encode("utf-8")
 
 
 @st.fragment
@@ -46,6 +63,15 @@ def render_aggregations(
     st.markdown("#### 📊 Raggruppamenti & Analisi Aggregata (Group By / Distinct)")
     st.caption("Le aggregazioni vengono calcolate in streaming considerando i filtri attualmente attivi.")
 
+    ignored_filters = st.session_state.get("ignored_filter_labels") or []
+    has_ignored = bool(ignored_filters)
+    if has_ignored:
+        st.error(
+            "🚫 **Aggregazioni ed esportazione bloccate**: sono presenti filtri non validi o incompleti che NON vengono "
+            "applicati alla query (" + "; ".join(f"`{lbl}`" for lbl in ignored_filters) + "). "
+            "Correggi o rimuovi queste condizioni prima di eseguire o esportare aggregazioni."
+        )
+
     all_cols = schema.column_names
     numeric_cols = [c.name for c in schema.columns if c.is_numeric()]
     current_filter_fp = QuerySpec(
@@ -57,6 +83,11 @@ def render_aggregations(
         global_search_columns=global_search_cols,
         global_search_logic=global_search_logic,
     ).get_filter_fingerprint()
+    ds_identity = (
+        getattr(engine, "current_dataset_path", None) or schema.source_path,
+        bool(getattr(engine, "_using_parquet_cache", False)),
+        getattr(engine, "_current_files_sig", None) or "",
+    )
 
     tab_group, tab_distinct = st.tabs(["Raggruppamento Multi-Colonna", "Valori Distinti (Distinct)"])
 
@@ -123,7 +154,24 @@ def render_aggregations(
         with metric_c6:
             max_col = st.selectbox("Massimo (MAX):", options=minmax_options, key="agg_max_col")
 
-        if st.button("🚀 Esegui Raggruppamento", type="primary", use_container_width=True):
+        current_agg_fp = json.dumps(
+            {
+                "ds": ds_identity,
+                "filter_fp": current_filter_fp,
+                "group_cols": list(group_cols),
+                "limit": int(limit_rows),
+                "count": bool(add_count),
+                "sum": sum_col,
+                "avg": avg_col,
+                "min": min_col,
+                "max": max_col,
+                "distinct": distinct_col,
+            },
+            sort_keys=True,
+            default=str,
+        )
+
+        if st.button("🚀 Esegui Raggruppamento", type="primary", use_container_width=True, disabled=has_ignored):
             if not group_cols:
                 st.warning("Seleziona almeno una colonna di raggruppamento.")
             else:
@@ -178,11 +226,18 @@ def render_aggregations(
                                 st.session_state["last_agg_df"] = df_agg
                                 st.session_state["last_agg_cols"] = group_cols
                                 st.session_state["last_agg_time"] = res.execution_time_seconds
-                                st.session_state["last_agg_fingerprint"] = current_filter_fp
+                                st.session_state["last_agg_fingerprint"] = current_agg_fp
+                                st.session_state["last_agg_total_groups"] = res.total_matching_rows
+                                st.session_state["last_agg_spec"] = spec
                             else:
                                 st.session_state["last_agg_df"] = None
+                                st.session_state.pop("last_agg_total_groups", None)
+                                st.session_state.pop("last_agg_spec", None)
                                 st.info("Nessun dato per i parametri specificati.")
                         except Exception as e:
+                            st.session_state["last_agg_df"] = None
+                            st.session_state.pop("last_agg_total_groups", None)
+                            st.session_state.pop("last_agg_spec", None)
                             if schema.source_format == "xml" and engine.current_sql_source is None:
                                 st.info(
                                     "ℹ️ **Dataset XML non ancora indicizzato**: per calcolare raggruppamenti e aggregazioni, "
@@ -191,37 +246,78 @@ def render_aggregations(
                             else:
                                 st.error(f"Errore durante l'aggregazione: {e}")
 
+        render_data_integrity_notices(engine, schema)
+
         # Render persistent aggregation result if available
         last_agg = st.session_state.get("last_agg_df")
         if last_agg is not None and not last_agg.empty:
-            if st.session_state.get("last_agg_fingerprint") != current_filter_fp:
-                st.warning("⚠️ I filtri attivi sono cambiati: riesegui il raggruppamento per aggiornare questi risultati.")
-            exec_time = st.session_state.get("last_agg_time", 0.0)
-            st.success(f"Calcolo completato in {exec_time:.3f} secondi!")
-            st.dataframe(last_agg, use_container_width=True)
+            is_agg_stale = st.session_state.get("last_agg_fingerprint") != current_agg_fp
+            if is_agg_stale:
+                st.warning(
+                    "⚠️ I filtri, le metriche o il dataset sono cambiati: riesegui il raggruppamento per aggiornare "
+                    "ed esportare questi risultati."
+                )
+                st.dataframe(last_agg, use_container_width=True)
+            else:
+                exec_time = st.session_state.get("last_agg_time", 0.0)
+                total_groups = int(st.session_state.get("last_agg_total_groups") or len(last_agg))
+                st.success(f"Calcolo completato in {exec_time:.3f} secondi!")
+                if total_groups > len(last_agg):
+                    st.warning(
+                        f"⚠️ **Risultato troncato dal limite di visualizzazione**: mostrati **{len(last_agg):,}** "
+                        f"su **{total_groups:,}** gruppi totali. Aumenta il limite o usa l'esportazione completa."
+                    )
+                st.dataframe(last_agg, use_container_width=True)
 
-            st.download_button(
-                label="📥 Esporta Aggregazione (CSV)",
-                data=last_agg.to_csv(index=False).encode("utf-8"),
-                file_name="aggregazione.csv",
-                mime="text/csv",
-                key="dl_agg_csv_btn",
-            )
+                dl_label = (
+                    f"📥 Scarica Anteprima Top {len(last_agg):,} di {total_groups:,} (CSV)"
+                    if total_groups > len(last_agg)
+                    else "📥 Esporta Aggregazione (CSV)"
+                )
+                dl_col1, dl_col2 = st.columns([1, 1])
+                with dl_col1:
+                    st.download_button(
+                        label=dl_label,
+                        data=_df_to_stata_safe_csv(last_agg),
+                        file_name="aggregazione.csv",
+                        mime="text/csv",
+                        key="dl_agg_csv_btn",
+                        disabled=has_ignored,
+                    )
+                last_agg_spec = st.session_state.get("last_agg_spec")
+                if total_groups > len(last_agg) and last_agg_spec is not None:
+                    with dl_col2:
+                        if st.button(
+                            f"💾 Esporta TUTTI i {total_groups:,} gruppi su disco (CSV)",
+                            key="btn_export_full_agg",
+                            disabled=has_ignored,
+                        ):
+                            dl_dir = Path.home() / "Downloads"
+                            out_dir = dl_dir if dl_dir.exists() else Path.home()
+                            out_path = out_dir / f"aggregazione_completa_{Path(schema.source_path).stem}.csv"
+                            try:
+                                full_spec = replace(last_agg_spec, limit=None, offset=None)
+                                n_exp = engine.export_query(
+                                    full_spec, str(out_path), export_format="csv", force_quote_text=True
+                                )
+                                st.success(f"✅ Esportati tutti i {n_exp:,} gruppi in `{out_path}`")
+                            except Exception as ex:
+                                st.error(f"Errore esportazione completa: {ex}")
 
-            last_cols = st.session_state.get("last_agg_cols", [])
-            if len(last_cols) == 1 and len(last_agg.columns) > 1:
-                try:
-                    group_col_name = last_agg.columns[0]
-                    primary_metric = last_agg.columns[1]
-                    chart_src = last_agg[[group_col_name, primary_metric]].head(20).copy()
-                    chart_src[group_col_name] = chart_src[group_col_name].fillna("(Vuoto)").astype(str)
-                    chart_src[primary_metric] = pd.to_numeric(chart_src[primary_metric], errors="coerce")
-                    chart_src = chart_src.dropna(subset=[primary_metric])
-                    if not chart_src.empty:
-                        chart_df = chart_src.set_index(group_col_name)[[primary_metric]]
-                        st.bar_chart(chart_df)
-                except Exception:
-                    pass
+                last_cols = st.session_state.get("last_agg_cols", [])
+                if len(last_cols) == 1 and len(last_agg.columns) > 1:
+                    try:
+                        group_col_name = last_agg.columns[0]
+                        primary_metric = last_agg.columns[1]
+                        chart_src = last_agg[[group_col_name, primary_metric]].head(20).copy()
+                        chart_src[group_col_name] = chart_src[group_col_name].fillna("(Vuoto)").astype(str)
+                        chart_src[primary_metric] = pd.to_numeric(chart_src[primary_metric], errors="coerce")
+                        chart_src = chart_src.dropna(subset=[primary_metric])
+                        if not chart_src.empty:
+                            chart_df = chart_src.set_index(group_col_name)[[primary_metric]]
+                            st.bar_chart(chart_df)
+                    except Exception:
+                        pass
 
     # 2. DISTINCT TAB
     with tab_distinct:
@@ -242,8 +338,18 @@ def render_aggregations(
             max_value=500,
             value=100,
         )
+        current_dist_fp = json.dumps(
+            {
+                "ds": ds_identity,
+                "filter_fp": current_filter_fp,
+                "col": sel_dist_col,
+                "limit": int(max_dist_vals),
+            },
+            sort_keys=True,
+            default=str,
+        )
 
-        if st.button("🔍 Mostra Valori Distinti", key="btn_fetch_distinct"):
+        if st.button("🔍 Mostra Valori Distinti", key="btn_fetch_distinct", disabled=has_ignored):
             if not sel_dist_col or not all_cols:
                 st.warning("Nessuna colonna disponibile per l'analisi distinta.")
             else:
@@ -266,11 +372,18 @@ def render_aggregations(
                         if res.row_count > 0:
                             df_dist = res.df if res.df is not None else pd.DataFrame(res.rows, columns=res.columns)
                             st.session_state["last_distinct_df"] = df_dist
-                            st.session_state["last_distinct_fingerprint"] = current_filter_fp
+                            st.session_state["last_distinct_fingerprint"] = current_dist_fp
+                            st.session_state["last_distinct_total_values"] = res.total_matching_rows
+                            st.session_state["last_distinct_spec"] = spec
                         else:
                             st.session_state["last_distinct_df"] = None
+                            st.session_state.pop("last_distinct_total_values", None)
+                            st.session_state.pop("last_distinct_spec", None)
                             st.info("Nessun valore trovato.")
                     except Exception as e:
+                        st.session_state["last_distinct_df"] = None
+                        st.session_state.pop("last_distinct_total_values", None)
+                        st.session_state.pop("last_distinct_spec", None)
                         if schema.source_format == "xml" and engine.current_sql_source is None:
                             st.info(
                                 "ℹ️ **Dataset XML non ancora indicizzato**: per visualizzare i valori distinti, "
@@ -279,15 +392,57 @@ def render_aggregations(
                         else:
                             st.error(f"Errore: {e}")
 
+        render_data_integrity_notices(engine, schema)
+
         last_dist = st.session_state.get("last_distinct_df")
         if last_dist is not None and not last_dist.empty:
-            if st.session_state.get("last_distinct_fingerprint") != current_filter_fp:
-                st.warning("⚠️ I filtri attivi sono cambiati: riesegui la ricerca per aggiornare i valori distinti.")
-            st.dataframe(last_dist, use_container_width=True)
-            st.download_button(
-                label="📥 Esporta Valori Distinti (CSV)",
-                data=last_dist.to_csv(index=False).encode("utf-8"),
-                file_name="valori_distinti.csv",
-                mime="text/csv",
-                key="dl_distinct_csv_btn",
-            )
+            is_dist_stale = st.session_state.get("last_distinct_fingerprint") != current_dist_fp
+            if is_dist_stale:
+                st.warning(
+                    "⚠️ I filtri, la colonna o il dataset sono cambiati: riesegui la ricerca per aggiornare "
+                    "ed esportare i valori distinti."
+                )
+                st.dataframe(last_dist, use_container_width=True)
+            else:
+                total_distinct = int(st.session_state.get("last_distinct_total_values") or len(last_dist))
+                if total_distinct > len(last_dist):
+                    st.warning(
+                        f"⚠️ **Risultato troncato dal limite di visualizzazione**: mostrati **{len(last_dist):,}** "
+                        f"su **{total_distinct:,}** valori distinti totali."
+                    )
+                st.dataframe(last_dist, use_container_width=True)
+
+                dist_dl_label = (
+                    f"📥 Scarica Anteprima Top {len(last_dist):,} di {total_distinct:,} (CSV)"
+                    if total_distinct > len(last_dist)
+                    else "📥 Esporta Valori Distinti (CSV)"
+                )
+                d_col1, d_col2 = st.columns([1, 1])
+                with d_col1:
+                    st.download_button(
+                        label=dist_dl_label,
+                        data=_df_to_stata_safe_csv(last_dist),
+                        file_name="valori_distinti.csv",
+                        mime="text/csv",
+                        key="dl_distinct_csv_btn",
+                        disabled=has_ignored,
+                    )
+                last_dist_spec = st.session_state.get("last_distinct_spec")
+                if total_distinct > len(last_dist) and last_dist_spec is not None:
+                    with d_col2:
+                        if st.button(
+                            f"💾 Esporta TUTTI i {total_distinct:,} valori distinti su disco (CSV)",
+                            key="btn_export_full_distinct",
+                            disabled=has_ignored,
+                        ):
+                            dl_dir = Path.home() / "Downloads"
+                            out_dir = dl_dir if dl_dir.exists() else Path.home()
+                            out_path = out_dir / f"valori_distinti_completi_{Path(schema.source_path).stem}.csv"
+                            try:
+                                full_spec = replace(last_dist_spec, limit=None, offset=None)
+                                n_exp = engine.export_query(
+                                    full_spec, str(out_path), export_format="csv", force_quote_text=True
+                                )
+                                st.success(f"✅ Esportati tutti i {n_exp:,} valori distinti in `{out_path}`")
+                            except Exception as ex:
+                                st.error(f"Errore esportazione completa: {ex}")

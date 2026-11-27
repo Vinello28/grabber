@@ -27,7 +27,7 @@ from src.ui.components.export_panel import render_export_panel
 from src.ui.components.filter_battery import get_type_icon, render_filter_battery
 from src.ui.components.system_stats import render_system_stats
 from src.ui.components.update_checker import render_update_checker
-from src.ui.state_manager import reset_dataset_ui_state
+from src.ui.state_manager import clear_derived_results_state, render_data_integrity_notices, reset_dataset_ui_state
 
 st.set_page_config(
     page_title="Grabber | Big Data Analytical Engine",
@@ -75,15 +75,23 @@ def main():
     if st.session_state.get("active_dataset_path") != schema.source_path:
         reset_dataset_ui_state()
         st.session_state["active_dataset_path"] = schema.source_path
+        st.session_state["_active_files_sig"] = getattr(engine, "_current_files_sig", None)
 
-    # Double check that the database view is ready (skip for unindexed XML)
+    # Double check that the database view is ready and sync schema if files changed on disk
     if not (schema.source_format == "xml" and engine.current_sql_source is None):
         try:
             engine.ensure_view_exists()
         except Exception:
             with contextlib.suppress(Exception):
-                schema = engine.connect_dataset(schema.source_path)
-                st.session_state["schema"] = schema
+                engine.connect_dataset(schema.source_path)
+        live_sig = getattr(engine, "_current_files_sig", None)
+        if engine.current_schema is not None and (
+            engine.current_schema is not schema or live_sig != st.session_state.get("_active_files_sig")
+        ):
+            schema = engine.current_schema
+            st.session_state["schema"] = schema
+            st.session_state["_active_files_sig"] = live_sig
+            clear_derived_results_state()
 
     # Dataset Header Banner
     st.subheader(f"📊 Dataset: `{Path(schema.source_path).name}`")
@@ -102,7 +110,11 @@ def main():
         else:
             st.metric("Dimensione", "N/D")
     with badge_cols[3]:
-        rows_str = f"{schema.row_count_estimate:,}" if schema.row_count_estimate is not None else "In calcolo..."
+        if schema.row_count_estimate is not None:
+            is_est = bool(getattr(schema, "row_count_is_estimated", False))
+            rows_str = f"~{schema.row_count_estimate:,} (stim.)" if is_est else f"{schema.row_count_estimate:,}"
+        else:
+            rows_str = "In calcolo..."
         st.metric("Record Totali", rows_str)
 
     st.divider()
@@ -168,7 +180,7 @@ def main():
         )
 
     with tab_schema:
-        _render_schema_tab(schema)
+        _render_schema_tab(schema, engine)
 
 
 def _render_welcome_screen():
@@ -189,8 +201,10 @@ def _render_welcome_screen():
     """)
 
 
-def _render_schema_tab(schema):
+def _render_schema_tab(schema, engine=None):
     st.markdown("#### ℹ️ Colonne e Tipi Rilevati nel Dataset")
+    if engine is not None:
+        render_data_integrity_notices(engine, schema)
     rows = []
     for c in schema.columns:
         samples_formatted = []

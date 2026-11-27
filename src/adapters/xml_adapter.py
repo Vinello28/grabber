@@ -10,9 +10,11 @@ import json
 import logging
 import multiprocessing
 import os
+import re
 from collections.abc import Callable, Generator
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any
 
@@ -22,10 +24,12 @@ import pyarrow.parquet as pq
 from lxml import etree
 
 from src.adapters.type_utils import (
-    classify_duckdb_type,
+    ZERO_PADDED_SQL_REGEX,
+    build_column_metas,
     compute_files_cache_key,
     escape_duckdb_file_expr,
-    extract_sample_values,
+    is_code_like_column,
+    normalize_numeric_text,
     safe_commonpath,
 )
 from src.core.interfaces import IDatasetAdapter
@@ -34,7 +38,32 @@ from src.core.paths import get_parquet_cache_dir
 
 logger = logging.getLogger(__name__)
 
-_XML_ID_COL_HINTS = ("CAP", "PARTITA_IVA", "P_IVA", "CODICE_FISCALE", "CF", "TEL", "TELEFONO", "COD_", "ID_")
+_RNA_SUBTREE_TAGS: frozenset[str] = frozenset({
+    "COMPONENTI_AIUTO",
+    "COMPONENTE_AIUTO",
+    "STRUMENTI_AIUTO",
+    "STRUMENTO_AIUTO",
+    "IMPORTO_NOMINALE",
+    "ELEMENTO_DI_AIUTO",
+})
+_HEADER_META_TAGS: frozenset[str] = frozenset({
+    "HEADER", "HEAD", "META", "METADATA", "INFO", "FOOTER", "SUMMARY", "PROLOG", "CONTROL",
+})
+_WRAPPER_HINT_TAGS: frozenset[str] = frozenset({
+    "DATI", "DATA", "DATASET", "DOCUMENT", "DOC", "FEED", "RESPONSE", "PAYLOAD",
+    "EXPORT", "MESSAGE", "ENVELOPE", "BODY", "CONTENT", "LIST", "LISTA",
+    "ITEMS", "RECORDS", "RESULTS", "ROWS",
+})
+_SUBRECORD_CHILD_TAGS: frozenset[str] = frozenset({
+    "COMPONENTE", "COMPONENTE_AIUTO", "STRUMENTO", "STRUMENTO_AIUTO",
+    "DETTAGLIO", "VOCE", "RIGA_DETTAGLIO", "LINE", "TAG",
+})
+_EU_AMOUNT_HINT_RE = re.compile(r"(?:,\d+|\.\d{3}\.\d{3})")
+_DATE_SAMPLE_RE = re.compile(
+    r"^(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})(?:[T ]\d{2}:\d{2}(?::\d{2})?)?$"
+)
+_ZERO_PADDED_XML_RE = re.compile(ZERO_PADDED_SQL_REGEX)
+_LONG_INT_XML_RE = re.compile(r"^[+-]?\d{16,}$")
 
 
 def _iterparse_safe(source: Any, events: tuple[str, ...]) -> etree.iterparse:
@@ -89,17 +118,24 @@ class XmlAdapter(IDatasetAdapter):
         if self.record_tag:
             return self.record_tag
 
-        # Key: (depth, tag_name) -> [count, has_element_children]
+        # Key: (depth, tag_name) -> [count, has_element_children, distinct_child_tags]
         stats: dict[tuple[int, str], list[Any]] = {}
         has_child_stack: list[bool] = []
+        child_tags_stack: list[set[str]] = []
         depth = 0
-        max_events = 10000
+        soft_max_events = 10_000
+        hard_max_events = 200_000
 
         try:
             context = _iterparse_safe(sample_file, events=("start", "end"))
             for event_idx, (event, elem) in enumerate(context):
-                if event_idx >= max_events:
+                if event_idx >= hard_max_events:
                     break
+                if event_idx >= soft_max_events and (not stats or depth == 0):
+                    if stats and any(d == 1 for d, _ in stats):
+                        break
+                    if depth == 0:
+                        break
 
                 if not isinstance(elem.tag, str):
                     if event == "end":
@@ -107,27 +143,43 @@ class XmlAdapter(IDatasetAdapter):
                     continue
 
                 if event == "start":
+                    tag_clean = self._strip_ns(elem.tag)
                     if has_child_stack:
                         has_child_stack[-1] = True
+                        child_tags_stack[-1].add(tag_clean)
                     has_child_stack.append(False)
+                    child_tags_stack.append(set())
                     depth += 1
                     continue
 
                 # event == "end"
                 depth = max(0, depth - 1)
                 had_children = has_child_stack.pop() if has_child_stack else False
+                own_child_tags = child_tags_stack.pop() if child_tags_stack else set()
                 if depth >= 1:
                     tag_name = self._strip_ns(elem.tag)
                     key = (depth, tag_name)
                     entry = stats.get(key)
                     if entry is None:
-                        stats[key] = [1, had_children]
+                        stats[key] = [1, had_children, set(own_child_tags)]
                     else:
                         entry[0] += 1
                         if had_children:
                             entry[1] = True
+                        entry[2].update(own_child_tags)
 
-                    if had_children and stats[key][0] >= 50:
+                    # Only early-stop when depth-1 records repeat, or after a depth-1 wrapper is closed
+                    depth1_non_header_seen = any(
+                        d == 1 and info[1] and t.upper() not in _HEADER_META_TAGS
+                        for (d, t), info in stats.items()
+                    )
+                    if (
+                        event_idx >= 2000
+                        and had_children
+                        and stats[key][0] >= 50
+                        and (depth == 1 or depth1_non_header_seen)
+                        and tag_name.upper() not in _HEADER_META_TAGS
+                    ):
                         _clear_element_and_preceding(elem)
                         break
 
@@ -137,30 +189,81 @@ class XmlAdapter(IDatasetAdapter):
             logger.debug("Rilevamento tag XML interrotto su %s: %s", sample_file, e)
 
         if stats:
-            # 1. Shallowest depth with repeating container elements (count >= 2, has children)
             repeating_containers = [
-                (d, t, info[0])
+                (d, t, info[0], info[2])
                 for (d, t), info in stats.items()
-                if d >= 1 and info[1] and info[0] >= 2
+                if d >= 1 and info[1] and info[0] >= 2 and t.upper() not in _HEADER_META_TAGS
             ]
+
+            # 0. Single-record container at depth 1: prefer non-header container holding diverse fields,
+            # unless it acts as a file/dataset wrapper enclosing repeating record elements deeper down.
+            depth1_containers = [
+                (d, t, info[0], info[2])
+                for (d, t), info in stats.items()
+                if d == 1 and info[1]
+            ]
+            non_header_d1 = [item for item in depth1_containers if item[1].upper() not in _HEADER_META_TAGS]
+            d1_pool = non_header_d1 or depth1_containers
+            deeper_repeating_tags = {t for d, t, _, _ in repeating_containers if d >= 2}
+            has_wrapper_d1 = any(
+                cnt == 1
+                and (
+                    (len(ctags) <= 2 and bool(ctags & deeper_repeating_tags))
+                    or (t.upper() in _WRAPPER_HINT_TAGS and bool(deeper_repeating_tags))
+                    or bool(
+                        (ctags & deeper_repeating_tags)
+                        and any(rt.upper() not in _SUBRECORD_CHILD_TAGS for rt in (ctags & deeper_repeating_tags))
+                    )
+                )
+                for _, t, cnt, ctags in d1_pool
+            )
+            if (
+                d1_pool
+                and all(cnt == 1 for _, _, cnt, _ in d1_pool)
+                and not has_wrapper_d1
+                and not any(d >= 2 for d, _, _, _ in repeating_containers if len(d1_pool) == 1 and d1_pool[0][1].upper() in _WRAPPER_HINT_TAGS)
+            ):
+                best_d1 = max(d1_pool, key=lambda item: len(item[3]))
+                if len(best_d1[3]) >= 3 or (non_header_d1 and not deeper_repeating_tags and len(best_d1[3]) >= 1):
+                    return best_d1[1]
+
+            # 1. Shallowest depth with repeating container elements (count >= 2, has children),
+            # skipping pure single-child wrapper containers if a deeper record exists
             if repeating_containers:
                 min_depth = min(item[0] for item in repeating_containers)
                 at_min_depth = [item for item in repeating_containers if item[0] == min_depth]
-                return max(at_min_depth, key=lambda item: item[2])[1]
+                best_shallow = max(at_min_depth, key=lambda item: item[2])
+                deeper = [item for item in repeating_containers if item[0] == min_depth + 1 and item[1] in best_shallow[3]]
+                if len(best_shallow[3]) == 1 and deeper and best_shallow[2] < max(d[2] for d in deeper):
+                    return max(deeper, key=lambda item: item[2])[1]
+                return best_shallow[1]
 
-            # 2. Any container element at shallowest depth (e.g. single-record XML)
+            # 2. Single-container XML: skip pure wrapper (<ITEMS><ITEM>...</ITEM></ITEMS>) and <HEADER>
             containers = [
-                (d, t, info[0])
+                (d, t, info[0], info[2])
                 for (d, t), info in stats.items()
                 if d >= 1 and info[1]
             ]
-            if containers:
-                min_depth = min(item[0] for item in containers)
-                at_min_depth = [item for item in containers if item[0] == min_depth]
-                return max(at_min_depth, key=lambda item: item[2])[1]
+            non_header_containers = [item for item in containers if item[1].upper() not in _HEADER_META_TAGS]
+            c_pool = non_header_containers or containers
+            if c_pool:
+                min_depth = min(item[0] for item in c_pool)
+                at_min_depth = [item for item in c_pool if item[0] == min_depth]
+                best_single = max(at_min_depth, key=lambda item: item[2])
+                if best_single[2] == 1 and len(best_single[3]) == 1:
+                    only_child = next(iter(best_single[3]))
+                    child_containers = [
+                        item for item in c_pool if item[0] == min_depth + 1 and item[1] == only_child
+                    ]
+                    if child_containers:
+                        return child_containers[0][1]
+                return best_single[1]
 
-            # 3. Fallback to highest-count element at depth 1
+            # 3. Fallback to highest-count element at depth 1 (excluding header tags when others exist)
             depth1 = [(t, info[0]) for (d, t), info in stats.items() if d == 1]
+            non_header_leaf_d1 = [(t, c) for t, c in depth1 if t.upper() not in _HEADER_META_TAGS]
+            if non_header_leaf_d1:
+                return max(non_header_leaf_d1, key=lambda item: item[1])[0]
             if depth1:
                 return max(depth1, key=lambda item: item[1])[0]
 
@@ -178,16 +281,18 @@ class XmlAdapter(IDatasetAdapter):
         if target_tag is None:
             target_tag = self.detect_record_tag(xml_file)
 
-        target_tag_upper = target_tag.upper()
+        target_tag_upper = self._strip_ns(target_tag).upper()
         count = 0
         file_label = source_label or os.path.basename(xml_file)
         in_target_depth = 0
+        cur_depth = 0
+        deferred_root_match = False
 
         try:
             context = _iterparse_safe(xml_file, events=("start", "end"))
             for event, elem in context:
                 if not isinstance(elem.tag, str):
-                    if event == "end" and in_target_depth == 0:
+                    if event == "end" and in_target_depth == 0 and not deferred_root_match:
                         _clear_element_and_preceding(elem)
                     continue
 
@@ -195,11 +300,35 @@ class XmlAdapter(IDatasetAdapter):
                 is_target = tag_name.upper() == target_tag_upper
 
                 if event == "start":
-                    if is_target:
+                    if cur_depth == 0 and is_target:
+                        # Defer root-level target match so <AIUTO><AIUTO>...</AIUTO></AIUTO> yields children, not root
+                        deferred_root_match = True
+                    elif is_target:
+                        deferred_root_match = False
                         in_target_depth += 1
+                    cur_depth += 1
                     continue
 
                 # event == "end"
+                cur_depth = max(0, cur_depth - 1)
+                if cur_depth == 0 and is_target:
+                    if deferred_root_match:
+                        if _sample_byte_sizes is not None:
+                            with contextlib.suppress(Exception):
+                                _sample_byte_sizes.append(len(etree.tostring(elem, encoding="utf-8")))
+                        record = self._flatten_element(elem)
+                        if record:
+                            if any(k.upper() == "FILE_SOURCE" for k in record):
+                                record["__GRABBER_FILE_SOURCE"] = file_label
+                            else:
+                                record["FILE_SOURCE"] = file_label
+                            yield record
+                            count += 1
+                    _clear_element_and_preceding(elem)
+                    if max_records and count >= max_records:
+                        break
+                    continue
+
                 if is_target:
                     in_target_depth = max(0, in_target_depth - 1)
                     if in_target_depth == 0:
@@ -207,7 +336,10 @@ class XmlAdapter(IDatasetAdapter):
                             with contextlib.suppress(Exception):
                                 _sample_byte_sizes.append(len(etree.tostring(elem, encoding="utf-8")))
                         record = self._flatten_element(elem)
-                        record["FILE_SOURCE"] = file_label
+                        if any(k.upper() == "FILE_SOURCE" for k in record):
+                            record["__GRABBER_FILE_SOURCE"] = file_label
+                        else:
+                            record["FILE_SOURCE"] = file_label
                         yield record
 
                         count += 1
@@ -215,7 +347,7 @@ class XmlAdapter(IDatasetAdapter):
 
                         if max_records and count >= max_records:
                             break
-                elif in_target_depth == 0:
+                elif in_target_depth == 0 and not deferred_root_match:
                     _clear_element_and_preceding(elem)
         except etree.XMLSyntaxError as e:
             logger.error("Errore di sintassi XML in %s dopo %d record: %s", xml_file, count, e)
@@ -227,72 +359,148 @@ class XmlAdapter(IDatasetAdapter):
             logger.warning("Errore durante la lettura streaming XML %s: %s", xml_file, e)
             raise
 
+    @staticmethod
+    def _sum_rna_amounts(raw_values: list[str]) -> tuple[bool, float | None]:
+        """Sum RNA monetary strings exactly using Decimal; return None total if any non-empty value is invalid."""
+        vals = [v.strip() for v in raw_values if v and v.strip()]
+        if not vals:
+            return False, None
+        compact_vals = [v.replace("\u00a0", "").replace(" ", "") for v in vals]
+        use_eu = any(_EU_AMOUNT_HINT_RE.search(cv) for cv in compact_vals)
+        loc = "eu" if use_eu else None
+        with localcontext() as ctx:
+            ctx.prec = 50
+            total = Decimal("0")
+            for v in vals:
+                norm = normalize_numeric_text(v, locale=loc)
+                if norm is None:
+                    return True, None
+                try:
+                    total += Decimal(norm)
+                except InvalidOperation:
+                    return True, None
+        val_f = float(total)
+        if val_f == 0.0:
+            val_f = 0.0
+        return True, val_f
+
     def _flatten_element(self, elem: etree._Element) -> dict[str, Any]:
-        """
-        Flatten an XML element into key-value pairs.
-        Extracts leaf elements, and calculates summary metrics for RNA nested lists.
-        """
+        """Flatten an XML element into key-value pairs preserving attributes, mixed text, and nested fields."""
         row: dict[str, Any] = {}
         nested_components = 0
         nested_instruments = 0
-        nominal_import = 0.0
-        has_nominal = False
-        aid_import = 0.0
-        has_aid = False
+        nominal_raws: list[str] = []
+        aid_raws: list[str] = []
+
+        def _add_field(key: str, text_val: str | None) -> None:
+            if key not in row:
+                row[key] = text_val
+            elif text_val:
+                existing = row[key]
+                if existing is None:
+                    row[key] = text_val
+                else:
+                    parts = str(existing).split(" | ")
+                    if text_val not in parts:
+                        row[key] = f"{existing} | {text_val}"
+
+        def _add_attrs(node: etree._Element, prefix: str) -> None:
+            for ak, av in node.attrib.items():
+                ak_clean = self._strip_ns(str(ak))
+                av_clean = str(av).strip()
+                if av_clean:
+                    _add_field(f"{prefix}@{ak_clean}" if prefix else f"@{ak_clean}", av_clean)
+
+        def _flatten_generic(node: etree._Element, prefix: str) -> None:
+            _add_attrs(node, prefix)
+            sub_elems = [s for s in node if isinstance(s.tag, str)]
+            if not sub_elems:
+                txt = "".join(node.itertext()).strip() or None
+                _add_field(prefix, txt)
+                return
+            has_mixed = bool(node.text and node.text.strip()) or any(bool(s.tail and s.tail.strip()) for s in node)
+            if has_mixed:
+                full_txt = re.sub(r"\s+", " ", "".join(node.itertext())).strip() or None
+                _add_field(prefix, full_txt)
+            for sub in sub_elems:
+                sub_name = self._strip_ns(sub.tag)
+                _flatten_generic(sub, f"{prefix}_{sub_name}")
+
+        _add_attrs(elem, "")
 
         for child in elem:
             if not isinstance(child.tag, str):
                 continue
             child_tag = self._strip_ns(child.tag)
+            elem_children = [s for s in child if isinstance(s.tag, str)]
 
-            # Check for nested sub-lists like COMPONENTI_AIUTO
-            if len(child) > 0:
-                for sub in child.iter():
-                    if not isinstance(sub.tag, str):
-                        continue
-                    sub_tag = self._strip_ns(sub.tag).upper()
-                    if sub_tag == "COMPONENTE_AIUTO":
-                        nested_components += 1
-                    elif sub_tag == "STRUMENTO_AIUTO":
-                        nested_instruments += 1
-                    elif sub_tag == "IMPORTO_NOMINALE" and sub.text and sub.text.strip():
-                        with contextlib.suppress(ValueError):
-                            nominal_import += float(sub.text.strip().replace(",", "."))
-                            has_nominal = True
-                    elif sub_tag == "ELEMENTO_DI_AIUTO" and sub.text and sub.text.strip():
-                        with contextlib.suppress(ValueError):
-                            aid_import += float(sub.text.strip().replace(",", "."))
-                            has_aid = True
-                    elif (
-                        sub_tag in ("SETTORE_ATTIVITA", "DES_OBIETTIVO", "COD_STRUMENTO")
-                        and sub.text
-                        and sub.text.strip()
-                        and sub_tag not in row
-                    ):
-                        row[sub_tag] = sub.text.strip()
+            # Check for nested element children (ignoring XML comments / processing instructions)
+            if elem_children:
+                subtree_tags = {
+                    self._strip_ns(sub.tag).upper() for sub in child.iter() if isinstance(sub.tag, str)
+                }
+                if subtree_tags & _RNA_SUBTREE_TAGS:
+                    _flatten_generic(child, child_tag)
+                    for sub in child.iter():
+                        if not isinstance(sub.tag, str):
+                            continue
+                        sub_tag = self._strip_ns(sub.tag).upper()
+                        if sub_tag == "COMPONENTE_AIUTO":
+                            nested_components += 1
+                        elif sub_tag == "STRUMENTO_AIUTO":
+                            nested_instruments += 1
+                        elif sub_tag == "IMPORTO_NOMINALE":
+                            nominal_raws.append("".join(sub.itertext()).strip())
+                        elif sub_tag == "ELEMENTO_DI_AIUTO":
+                            aid_raws.append("".join(sub.itertext()).strip())
+                        elif sub_tag in ("SETTORE_ATTIVITA", "DES_OBIETTIVO", "COD_STRUMENTO"):
+                            txt = "".join(sub.itertext()).strip() or None
+                            if txt:
+                                _add_field(sub_tag, txt)
+                else:
+                    _flatten_generic(child, child_tag)
             else:
-                text_val = child.text.strip() if (child.text and child.text.strip()) else None
-                row[child_tag] = text_val
+                _add_attrs(child, child_tag)
+                text_val = "".join(child.itertext()).strip() or None
+                _add_field(child_tag, text_val)
 
-        # Add summaries if found (preserving 0.0 and negative amounts)
+        # Add summaries if found (preserving 0.0 and negative amounts; None when any non-empty input is unparseable)
         if nested_components > 0:
             row["NUM_COMPONENTI"] = nested_components
         if nested_instruments > 0:
             row["NUM_STRUMENTI"] = nested_instruments
+        has_nominal, nominal_total = self._sum_rna_amounts(nominal_raws)
         if has_nominal:
-            row["IMPORTO_NOMINALE_TOTALE"] = round(nominal_import, 2)
+            row["IMPORTO_NOMINALE_TOTALE"] = nominal_total
+        has_aid, aid_total = self._sum_rna_amounts(aid_raws)
         if has_aid:
-            row["ELEMENTO_DI_AIUTO_TOTALE"] = round(aid_import, 2)
+            row["ELEMENTO_DI_AIUTO_TOTALE"] = aid_total
 
         return row
 
+    @staticmethod
+    def has_valid_cache(cache_path: Path, expected_files: int | None = None) -> bool:
+        """Return True only if manifest.json confirms complete indexing AND Parquet parts exist."""
+        if not cache_path.exists():
+            return False
+        manifest_file = cache_path / "manifest.json"
+        if not manifest_file.exists():
+            return False
+        try:
+            data = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if data.get("completed") is not True:
+                return False
+            if expected_files is not None and int(data.get("total_files", -1)) != expected_files:
+                return False
+        except Exception:
+            return False
+        return any(cache_path.glob("**/*.parquet"))
+
     def build_sql_source(self, path_or_files: Any) -> str:
-        """
-        For XML, returns the parquet cache view if available.
-        Otherwise raises guidance.
-        """
+        """For XML, returns the verified Parquet cache view if complete, otherwise raises guidance."""
         cache_path = self.get_cache_path(path_or_files)
-        if cache_path.exists() and any(cache_path.glob("**/*.parquet")):
+        expected = len(path_or_files) if isinstance(path_or_files, list) else None
+        if self.has_valid_cache(cache_path, expected_files=expected):
             safe_cache = escape_duckdb_file_expr(str(cache_path.resolve()))
             return f"read_parquet('{safe_cache}/**/*.parquet', union_by_name=true)"
         raise RuntimeError("XML dataset must be indexed/cached to Parquet for direct SQL query execution.")
@@ -320,7 +528,7 @@ class XmlAdapter(IDatasetAdapter):
             source_path = sample_file
 
         cache_path = self.get_cache_path(path_or_files)
-        has_cache = cache_path.exists() and any(cache_path.glob("**/*.parquet"))
+        has_cache = self.has_valid_cache(cache_path, expected_files=file_count)
 
         # If already indexed, retrieve rich unified schema directly from Parquet files
         if has_cache:
@@ -332,25 +540,9 @@ class XmlAdapter(IDatasetAdapter):
                 count_rows = duckdb_conn.execute(f"SELECT COUNT(*) FROM {sql_source}").fetchall()
                 total_rows = count_rows[0][0] if count_rows else None
 
-                columns: list[ColumnMeta] = []
-                for row in describe_rows:
-                    col_name = str(row[0])
-                    native_type = str(row[1]).upper()
-                    sample_chunk = sample_table.column(col_name) if col_name in sample_table.column_names else None
-                    sample_vals = extract_sample_values(sample_chunk, max_items=5)
-                    data_type = classify_duckdb_type(native_type, sample_chunk)
-                    # Preserve semantic XML field inference when Parquet stored leaves as VARCHAR
-                    if data_type == DataType.TEXT and "VARCHAR" in native_type and sample_vals:
-                        data_type = self._infer_field_type(col_name, sample_vals)
-
-                    columns.append(
-                        ColumnMeta(
-                            name=col_name,
-                            data_type=data_type,
-                            native_type=native_type,
-                            sample_values=sample_vals,
-                        )
-                    )
+                columns = build_column_metas(
+                    duckdb_conn, describe_rows, sample_table, sql_source, refine=self._infer_field_type
+                )
 
                 return DatasetSchema(
                     source_path=source_path,
@@ -364,28 +556,38 @@ class XmlAdapter(IDatasetAdapter):
             except Exception as e:
                 logger.warning("Cache Parquet XML non valida (%s); fallback a lettura XML.", e)
 
-        # Find first non-empty XML file for record tag & schema sampling
+        # Find best non-empty XML file for record tag & schema sampling (skip metadata-only files when possible)
         sample_records: list[dict[str, Any]] = []
         sample_xml_bytes: list[int] = []
         sampled_file_size = 0
 
+        checked_candidates = 0
         for candidate in file_list:
             if not os.path.isfile(candidate) or os.path.getsize(candidate) == 0:
                 continue
+            checked_candidates += 1
             cand_tag = self.detect_record_tag(candidate)
             bytes_acc: list[int] = []
-            recs = list(
-                self.iter_records(
-                    candidate,
-                    target_tag=cand_tag,
-                    max_records=200,
-                    _sample_byte_sizes=bytes_acc,
+            try:
+                recs = list(
+                    self.iter_records(
+                        candidate,
+                        target_tag=cand_tag,
+                        max_records=200,
+                        _sample_byte_sizes=bytes_acc,
+                    )
                 )
-            )
+            except (etree.XMLSyntaxError, EOFError):
+                if sample_records:
+                    break
+                raise
             if recs:
                 sample_records = recs
                 sample_xml_bytes = bytes_acc
                 sampled_file_size = os.path.getsize(candidate)
+                if cand_tag.upper() not in _HEADER_META_TAGS:
+                    break
+            if checked_candidates >= 5 and sample_records:
                 break
 
         if not sample_records:
@@ -415,7 +617,8 @@ class XmlAdapter(IDatasetAdapter):
             )
 
         # Estimate row count accurately from raw XML bytes of sampled elements
-        if len(sample_records) < 200 and file_count == 1:
+        is_exact_count = len(sample_records) < 200 and file_count == 1
+        if is_exact_count:
             estimated_rows: int | None = len(sample_records)
         elif sample_xml_bytes:
             avg_record_bytes = max(50.0, sum(sample_xml_bytes) / len(sample_xml_bytes))
@@ -435,14 +638,24 @@ class XmlAdapter(IDatasetAdapter):
             total_size_bytes=total_size,
             file_count=file_count,
             table_identifier="xml_source",
+            row_count_is_estimated=not is_exact_count,
         )
 
     def _infer_field_type(self, name: str, samples: list[Any]) -> DataType:
         name_upper = name.upper()
         if any(kw in name_upper for kw in ("DATA_", "_DATA")):
-            return DataType.DATE
-        if any(kw in name_upper for kw in _XML_ID_COL_HINTS):
-            return DataType.CATEGORICAL if any(kw in name_upper for kw in ("COD_",)) else DataType.TEXT
+            non_empty = [str(s).strip() for s in samples if s is not None and str(s).strip()]
+            if non_empty and all(_DATE_SAMPLE_RE.match(s) for s in non_empty):
+                return DataType.DATE
+            return DataType.TEXT
+        if (
+            is_code_like_column(name)
+            or name_upper == "ID"
+            or name_upper.startswith("ID_")
+            or name_upper.endswith("_ID")
+            or "COD_" in name_upper
+        ):
+            return DataType.TEXT
         if any(kw in name_upper for kw in ("REGIONE", "DES_TIPO", "TIPO_")):
             return DataType.CATEGORICAL
 
@@ -450,15 +663,19 @@ class XmlAdapter(IDatasetAdapter):
             if isinstance(val, bool):
                 return False
             if isinstance(val, (int, float)):
-                return val == val and abs(val) != float("inf")
+                if not (val == val and abs(val) != float("inf")):
+                    return False
+                return not (isinstance(val, int) and abs(val) >= 10**15)
             s = str(val).strip()
             if not s:
                 return False
-            # Reject leading-zero identifiers (CAP '00100', P.IVA '01234567890')
-            if len(s) > 1 and s.startswith("0") and not s.startswith(("0.", "0,")):
+            if _ZERO_PADDED_XML_RE.match(s) or _LONG_INT_XML_RE.match(s):
+                return False
+            norm = normalize_numeric_text(s)
+            if norm is None:
                 return False
             try:
-                num = float(s.replace(",", "."))
+                num = float(norm)
                 return num == num and abs(num) != float("inf")
             except ValueError:
                 return False
@@ -493,18 +710,39 @@ class XmlAdapter(IDatasetAdapter):
         processed_bytes = 0
         total_rows_converted = 0
 
-        # Detect record tag from the first non-empty file
+        # Detect record tag across up to 5 non-empty XML files, preferring repeating non-header record tags
         target_tag = self.record_tag
         if not target_tag:
+            fallback_tag: str | None = None
+            non_empty_checked = 0
             for candidate in files:
-                if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
-                    cand_tag = self.detect_record_tag(candidate)
-                    # Confirm at least 1 record if possible
-                    if any(self.iter_records(candidate, target_tag=cand_tag, max_records=1)):
-                        target_tag = cand_tag
+                if not os.path.isfile(candidate) or os.path.getsize(candidate) == 0:
+                    continue
+                non_empty_checked += 1
+                cand_tag = self.detect_record_tag(candidate)
+                try:
+                    recs = list(self.iter_records(candidate, target_tag=cand_tag, max_records=2))
+                except (etree.XMLSyntaxError, EOFError):
+                    if fallback_tag:
                         break
+                    recs = []
+                if len(recs) >= 2 and cand_tag.upper() not in _HEADER_META_TAGS:
+                    target_tag = cand_tag
+                    break
+                if (
+                    (fallback_tag is None and recs)
+                    or (
+                        fallback_tag
+                        and fallback_tag.upper() in _HEADER_META_TAGS
+                        and recs
+                        and cand_tag.upper() not in _HEADER_META_TAGS
+                    )
+                ):
+                    fallback_tag = cand_tag
+                if non_empty_checked >= 5 and fallback_tag:
+                    break
             if not target_tag:
-                target_tag = self.detect_record_tag(files[0])
+                target_tag = fallback_tag or self.detect_record_tag(files[0])
 
         common_root = safe_commonpath(files, "") if len(files) > 1 else ""
         if common_root and os.path.isfile(common_root):
@@ -557,29 +795,33 @@ class XmlAdapter(IDatasetAdapter):
 
         # Sequential path (single file or 1 worker): stream batch progress when len(files) == 1
         if len(files) == 1 or max_workers <= 1:
-            for file_idx, fpath in enumerate(files):
-                label = _label_for(fpath)
-                if len(files) == 1 and progress_callback:
-                    file_size = os.path.getsize(fpath)
+            try:
+                for file_idx, fpath in enumerate(files):
+                    label = _label_for(fpath)
+                    if len(files) == 1 and progress_callback:
+                        file_size = os.path.getsize(fpath)
 
-                    def _on_batch(rows_so_far: int, _fs: int = file_size) -> None:
-                        est_frac = min(0.95, 0.05 + (rows_so_far / max(1, rows_so_far + chunk_size)))
-                        progress_callback(est_frac, int(_fs * est_frac), rows_so_far)
+                        def _on_batch(rows_so_far: int, _fs: int = file_size) -> None:
+                            est_frac = min(0.95, 0.05 + (rows_so_far / max(1, rows_so_far + chunk_size)))
+                            progress_callback(est_frac, int(_fs * est_frac), rows_so_far)
 
-                    file_size, rows = _convert_single_xml_worker(
-                        fpath, file_idx, output_dir_str, target_tag, chunk_size, label, _on_batch
-                    )
-                else:
-                    file_size, rows = _convert_single_xml_worker(
-                        fpath, file_idx, output_dir_str, target_tag, chunk_size, label
-                    )
-                processed_bytes += file_size
-                total_rows_converted += rows
-                if progress_callback:
-                    frac = min(1.0, processed_bytes / total_bytes) if total_bytes > 0 else 1.0
-                    progress_callback(frac, processed_bytes, total_rows_converted)
-            _write_manifest(total_rows_converted)
-            return output_dir
+                        file_size, rows = _convert_single_xml_worker(
+                            fpath, file_idx, output_dir_str, target_tag, chunk_size, label, _on_batch
+                        )
+                    else:
+                        file_size, rows = _convert_single_xml_worker(
+                            fpath, file_idx, output_dir_str, target_tag, chunk_size, label
+                        )
+                    processed_bytes += file_size
+                    total_rows_converted += rows
+                    if progress_callback:
+                        frac = min(1.0, processed_bytes / total_bytes) if total_bytes > 0 else 1.0
+                        progress_callback(frac, processed_bytes, total_rows_converted)
+                _write_manifest(total_rows_converted)
+                return output_dir
+            except BaseException:
+                _clear_partial_parts()
+                raise
 
         # Multi-process parallel conversion across workers using 'spawn' for multi-thread safety
         try:
@@ -611,15 +853,22 @@ class XmlAdapter(IDatasetAdapter):
             _clear_partial_parts()
             processed_bytes = 0
             total_rows_converted = 0
-            for file_idx, fpath in enumerate(files):
-                file_size, rows = _convert_single_xml_worker(
-                    fpath, file_idx, output_dir_str, target_tag, chunk_size, _label_for(fpath)
-                )
-                processed_bytes += file_size
-                total_rows_converted += rows
-                if progress_callback:
-                    frac = min(1.0, processed_bytes / total_bytes) if total_bytes > 0 else 1.0
-                    progress_callback(frac, processed_bytes, total_rows_converted)
+            try:
+                for file_idx, fpath in enumerate(files):
+                    file_size, rows = _convert_single_xml_worker(
+                        fpath, file_idx, output_dir_str, target_tag, chunk_size, _label_for(fpath)
+                    )
+                    processed_bytes += file_size
+                    total_rows_converted += rows
+                    if progress_callback:
+                        frac = min(1.0, processed_bytes / total_bytes) if total_bytes > 0 else 1.0
+                        progress_callback(frac, processed_bytes, total_rows_converted)
+            except BaseException:
+                _clear_partial_parts()
+                raise
+        except BaseException:
+            _clear_partial_parts()
+            raise
 
         _write_manifest(total_rows_converted)
         return output_dir
@@ -681,20 +930,24 @@ def _convert_single_xml_worker(
     part_idx = 0
     batch: list[dict[str, Any]] = []
 
-    for record in adapter.iter_records(fpath, target_tag=target_tag, source_label=source_label):
-        batch.append(record)
-        if len(batch) >= chunk_size:
+    try:
+        for record in adapter.iter_records(fpath, target_tag=target_tag, source_label=source_label):
+            batch.append(record)
+            if len(batch) >= chunk_size:
+                adapter._write_parquet_batch(batch, output_dir, file_idx, part_idx)
+                total_rows += len(batch)
+                batch = []
+                part_idx += 1
+                if batch_callback:
+                    batch_callback(total_rows)
+
+        if batch:
             adapter._write_parquet_batch(batch, output_dir, file_idx, part_idx)
             total_rows += len(batch)
-            batch = []
-            part_idx += 1
             if batch_callback:
                 batch_callback(total_rows)
-
-    if batch:
-        adapter._write_parquet_batch(batch, output_dir, file_idx, part_idx)
-        total_rows += len(batch)
-        if batch_callback:
-            batch_callback(total_rows)
+    except etree.XMLSyntaxError as e:
+        # lxml XMLSyntaxError holds an unpicklable _ListErrorLog across multiprocessing boundaries
+        raise ValueError(f"Errore di sintassi XML in {fpath}: {e}") from None
 
     return file_size, total_rows

@@ -8,7 +8,7 @@ Supports Notion / Airtable style nested filter groups.
 from __future__ import annotations
 
 import datetime
-import math
+import re
 import uuid
 from typing import Any
 
@@ -81,6 +81,7 @@ def _clear_all_filters_callback() -> None:
         "filter_groups_comb_logic",
         "radio_filter_groups_comb_logic",
         "_prev_filter_signature",
+        "ignored_filter_labels",
     ):
         if state_key in st.session_state:
             del st.session_state[state_key]
@@ -281,6 +282,9 @@ def render_filter_battery(
         filter_group_logic = BooleanOperator(selected_fg_comb)
 
     column_map: dict[str, ColumnMeta] = {c.name: c for c in schema.columns}
+    # Conditions filled in by the user but not applicable (e.g. 'abc' in a numeric filter):
+    # reported explicitly instead of being silently left out of the query.
+    ignored_filter_labels: list[str] = []
     col_display_options = [f"{get_type_icon(c.data_type)} {c.name}" for c in schema.columns]
     col_name_by_display = {f"{get_type_icon(c.data_type)} {c.name}": c.name for c in schema.columns}
     col_display_by_name = {c.name: f"{get_type_icon(c.data_type)} {c.name}" for c in schema.columns}
@@ -465,7 +469,7 @@ def render_filter_battery(
                         entries_to_delete.append((grp_id, entry_id))
 
                 # Build FilterRule object if valid
-                if _is_filter_valid(sel_op, val, val_to, dtype=dtype):
+                if _is_filter_valid(sel_op, val, val_to, dtype=dtype, col_meta=meta):
                     term_logic_val = entry.get("term_logic", BooleanOperator.OR.value)
                     term_logic_enum = (
                         BooleanOperator(term_logic_val)
@@ -481,6 +485,9 @@ def render_filter_battery(
                     )
                     group_rules.append(rule)
                     flat_filter_rules.append(rule)
+                elif _has_user_input(val, val_to):
+                    shown_val = f"{val} – {val_to}" if val_to not in (None, "") else val
+                    ignored_filter_labels.append(f"{selected_col_name} {_get_op_label(sel_op)} «{shown_val}»")
 
             # Bottom of group: Add condition button
             btn_add_cond_col, _ = st.columns([3.5, 6.5])
@@ -554,6 +561,14 @@ def render_filter_battery(
     human_summary = QueryBuilder.build_human_readable_filter_summary(preview_spec)
     if human_summary:
         st.info(f"🎯 **Criterio applicato**: `{human_summary}`")
+    ignored_filter_labels.extend(QueryBuilder.collect_ignored_filters(preview_spec, schema.columns))
+    st.session_state["ignored_filter_labels"] = list(ignored_filter_labels)
+    if ignored_filter_labels:
+        st.warning(
+            "⚠️ **Filtri NON applicati** (valore non valido per il tipo di colonna): "
+            + "; ".join(f"`{lbl}`" for lbl in ignored_filter_labels)
+            + ". I risultati non tengono conto di queste condizioni: correggile o rimuovile."
+        )
 
     # Reset pagination to page 1 when criteria change
     search_sig = (
@@ -708,6 +723,28 @@ def _render_value_inputs(
         return sel_bool, None
 
     if meta.data_type == DataType.DATE:
+        nt_up = (meta.native_type or "").upper()
+        is_time_col = nt_up.startswith("TIME") and "TIMESTAMP" not in nt_up
+        if is_time_col:
+            if op == FilterOperator.BETWEEN:
+                t_c1, t_c2 = st.columns(2)
+                min_key = f"val_min_{entry_id}"
+                max_key = f"val_max_{entry_id}"
+                if min_key not in st.session_state:
+                    st.session_state[min_key] = _scalar_str_default(entry.get("value"))
+                if max_key not in st.session_state:
+                    st.session_state[max_key] = _scalar_str_default(entry.get("value_to"))
+                with t_c1:
+                    t_min = st.text_input("Ora inizio", key=min_key, placeholder="HH:MM:SS")
+                with t_c2:
+                    t_max = st.text_input("Ora fine", key=max_key, placeholder="HH:MM:SS")
+                return t_min, t_max
+            single_t_key = f"val_single_{entry_id}"
+            if single_t_key not in st.session_state:
+                st.session_state[single_t_key] = _scalar_str_default(entry.get("value"))
+            t_val = st.text_input("Orario", key=single_t_key, placeholder="HH:MM:SS")
+            return t_val, None
+
         if op == FilterOperator.BETWEEN:
             d_c1, d_c2 = st.columns(2)
             min_key = f"val_date_min_{entry_id}"
@@ -768,15 +805,18 @@ def _render_value_inputs(
                 placeholder="es. 50000",
             )
         if min_v and max_v:
-            try:
-                f_min = float(str(min_v).replace(",", "."))
-                f_max = float(str(max_v).replace(",", "."))
-                if not (math.isfinite(f_min) and math.isfinite(f_max)):
-                    st.caption("⚠️ Inserire valori numerici finiti")
-                elif f_min > f_max:
-                    st.caption("ℹ️ Minimo superiore al massimo: l'intervallo verrà scambiato automaticamente")
-            except ValueError:
-                st.caption("⚠️ Inserire valori numerici validi")
+            l1 = QueryBuilder._format_numeric_literal(min_v, native_type=meta.native_type, locale=meta.numeric_locale)
+            l2 = QueryBuilder._format_numeric_literal(max_v, native_type=meta.native_type, locale=meta.numeric_locale)
+            if l1 is None or l2 is None:
+                st.caption("⚠️ Inserire valori numerici finiti validi")
+            else:
+                try:
+                    f_min = float(l1)
+                    f_max = float(l2)
+                    if f_min > f_max:
+                        st.caption("ℹ️ Minimo superiore al massimo: l'intervallo verrà scambiato automaticamente")
+                except ValueError:
+                    pass
         return min_v, max_v
 
     if op in (FilterOperator.IN_LIST, FilterOperator.NOT_IN_LIST):
@@ -847,15 +887,49 @@ def _render_value_inputs(
 
     if op == FilterOperator.REGEX and val and not QueryBuilder.is_valid_duckdb_regex(str(val).strip()):
         st.caption("⚠️ Espressione regolare non valida o non supportata da DuckDB RE2 (es. lookaround/backreference)")
-    elif op in (FilterOperator.GT, FilterOperator.GTE, FilterOperator.LT, FilterOperator.LTE) and val:
-        try:
-            f_v = float(str(val).strip().replace(",", "."))
-            if not math.isfinite(f_v):
-                st.caption("⚠️ Inserire un numero finito")
-        except ValueError:
-            st.caption("⚠️ Inserire un numero valido")
+    elif (
+        (
+            op in (FilterOperator.GT, FilterOperator.GTE, FilterOperator.LT, FilterOperator.LTE)
+            or (meta.data_type == DataType.NUMERIC and op in (FilterOperator.EQUALS, FilterOperator.NOT_EQUALS))
+        )
+        and val
+        and QueryBuilder._format_numeric_literal(val, native_type=meta.native_type, locale=meta.numeric_locale) is None
+    ):
+        st.caption("⚠️ Inserire un numero finito valido")
 
     return val, None
+
+
+def _is_valid_time_text(raw: Any) -> bool:
+    if raw is None:
+        return False
+    s = str(raw).strip()
+    if not re.match(r"^\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$", s):
+        return False
+    try:
+        datetime.time.fromisoformat(s)
+        return True
+    except ValueError:
+        return False
+
+
+def _parse_user_number(raw: Any) -> float:
+    """Parse a user-typed number ('1.234,56', '1,5', '1.000.000'); raises ValueError if invalid."""
+    normalized = QueryBuilder.normalize_numeric_text(raw)
+    if normalized is None:
+        raise ValueError(f"Valore numerico non valido: {raw!r}")
+    return float(normalized)
+
+
+def _has_user_input(val: Any, val_to: Any) -> bool:
+    """True if the user typed/selected something for a condition (as opposed to an untouched one)."""
+    for v in (val, val_to):
+        if isinstance(v, (list, tuple, set)):
+            if len(v) > 0:
+                return True
+        elif v is not None and str(v).strip():
+            return True
+    return False
 
 
 def _is_filter_valid(
@@ -863,12 +937,24 @@ def _is_filter_valid(
     val: Any,
     val_to: Any,
     dtype: DataType = DataType.TEXT,
+    col_meta: ColumnMeta | None = None,
 ) -> bool:
+    native_type = (col_meta.native_type or "") if col_meta is not None else ""
+    locale = col_meta.numeric_locale if col_meta is not None else None
     if op in (FilterOperator.IS_NULL, FilterOperator.IS_NOT_NULL):
         return True
     if dtype == DataType.BOOLEAN:
+        if op in (FilterOperator.IN_LIST, FilterOperator.NOT_IN_LIST):
+            if not isinstance(val, (list, tuple, set)) or len(val) == 0:
+                return False
+            return all(item is None or QueryBuilder._parse_bool_literal(item) is not None for item in val)
         return QueryBuilder._parse_bool_literal(val) is not None
     if dtype == DataType.DATE:
+        nt_up = native_type.upper()
+        if nt_up.startswith("TIME") and "TIMESTAMP" not in nt_up:
+            if op == FilterOperator.BETWEEN:
+                return _is_valid_time_text(val) and _is_valid_time_text(val_to)
+            return _is_valid_time_text(val)
         if op == FilterOperator.BETWEEN:
             return (
                 QueryBuilder._parse_date_or_ts_literal(val) is not None
@@ -883,24 +969,25 @@ def _is_filter_valid(
         s_val, s_to = str(val).strip(), str(val_to).strip()
         if not (s_val and s_to):
             return False
-        try:
-            f_min = float(s_val.replace(",", "."))
-            f_max = float(s_to.replace(",", "."))
-            return math.isfinite(f_min) and math.isfinite(f_max)
-        except ValueError:
-            return False
+        return (
+            QueryBuilder._format_numeric_literal(s_val, native_type=native_type, locale=locale) is not None
+            and QueryBuilder._format_numeric_literal(s_to, native_type=native_type, locale=locale) is not None
+        )
     if op in (FilterOperator.GT, FilterOperator.GTE, FilterOperator.LT, FilterOperator.LTE):
         if val is None or not str(val).strip():
             return False
-        try:
-            f_val = float(str(val).strip().replace(",", "."))
-            return math.isfinite(f_val)
-        except ValueError:
-            return False
+        return QueryBuilder._format_numeric_literal(val, native_type=native_type, locale=locale) is not None
     if op in (FilterOperator.IN_LIST, FilterOperator.NOT_IN_LIST):
-        return isinstance(val, (list, tuple, set)) and len(val) > 0
+        if not isinstance(val, (list, tuple, set)) or len(val) == 0:
+            return False
+        if dtype == DataType.NUMERIC:
+            return all(
+                item is None or QueryBuilder._format_numeric_literal(item, native_type=native_type, locale=locale) is not None
+                for item in val
+            )
+        return True
     if op in (FilterOperator.CONTAINS, FilterOperator.NOT_CONTAINS):
         return bool(val is not None and QueryBuilder.parse_search_tokens(str(val)))
     if dtype == DataType.NUMERIC and op in (FilterOperator.EQUALS, FilterOperator.NOT_EQUALS):
-        return QueryBuilder._format_numeric_literal(val) is not None
+        return QueryBuilder._format_numeric_literal(val, native_type=native_type, locale=locale) is not None
     return bool(val is not None and str(val).strip())

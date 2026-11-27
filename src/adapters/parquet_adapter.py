@@ -12,13 +12,12 @@ from typing import Any
 import duckdb
 
 from src.adapters.type_utils import (
-    classify_duckdb_type,
+    build_column_metas,
     escape_duckdb_file_expr,
-    extract_sample_values,
     safe_commonpath,
 )
 from src.core.interfaces import IDatasetAdapter
-from src.core.models import ColumnMeta, DatasetSchema, DataType
+from src.core.models import DatasetSchema
 
 
 class ParquetAdapter(IDatasetAdapter):
@@ -58,7 +57,16 @@ class ParquetAdapter(IDatasetAdapter):
             source_path = safe_commonpath(path_or_files, sample_file)
         else:
             sample_file = str(path_or_files)
-            if os.path.exists(sample_file):
+            if os.path.isdir(sample_file):
+                matched = [
+                    os.path.join(root, fn)
+                    for root, _, fns in os.walk(sample_file)
+                    for fn in fns
+                    if fn.lower().endswith((".parquet", ".pq")) and not fn.startswith((".", "~$"))
+                ]
+                file_count = max(1, len(matched))
+                total_size = sum(os.path.getsize(f) for f in matched if os.path.isfile(f))
+            elif os.path.exists(sample_file):
                 file_count = 1
                 total_size = os.path.getsize(sample_file)
             else:
@@ -72,22 +80,7 @@ class ParquetAdapter(IDatasetAdapter):
         describe_rows = duckdb_conn.execute(f"DESCRIBE SELECT * FROM {sql_source} LIMIT 10").fetchall()
         sample_table = duckdb_conn.sql(f"SELECT * FROM {sql_source} LIMIT 1000").to_arrow_table()
 
-        columns: list[ColumnMeta] = []
-        for row in describe_rows:
-            col_name = str(row[0])
-            native_type = str(row[1]).upper()
-
-            sample_chunk = sample_table.column(col_name) if col_name in sample_table.column_names else None
-            data_type = self._classify_type(native_type, sample_chunk)
-            sample_vals = extract_sample_values(sample_chunk, max_items=5)
-
-            col_meta = ColumnMeta(
-                name=col_name,
-                data_type=data_type,
-                native_type=native_type,
-                sample_values=sample_vals,
-            )
-            columns.append(col_meta)
+        columns = build_column_metas(duckdb_conn, describe_rows, sample_table, sql_source)
 
         return DatasetSchema(
             source_path=source_path,
@@ -97,6 +90,3 @@ class ParquetAdapter(IDatasetAdapter):
             file_count=file_count,
             table_identifier="parquet_source",
         )
-
-    def _classify_type(self, native_type: str, sample_chunk: Any | None) -> DataType:
-        return classify_duckdb_type(native_type, sample_chunk)

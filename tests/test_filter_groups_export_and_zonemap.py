@@ -63,7 +63,7 @@ def test_query_builder_zonemap_pushdown_vs_varchar() -> None:
     # VARCHAR GT (retains TRY_CAST)
     spec_gt_varchar = QuerySpec(filters=[FilterRule(column="val_str", operator=FilterOperator.GT, value=100)])
     sql_varchar = QueryBuilder.build_where_clause(spec_gt_varchar, cols)
-    assert sql_varchar == 'WHERE TRY_CAST("val_str" AS DOUBLE) > 100.0'
+    assert sql_varchar == 'WHERE ' + QueryBuilder.numeric_text_expr('"val_str"') + ' > 100.0'
 
     # Native EQUALS & NOT_EQUALS
     spec_eq_native = QuerySpec(filters=[FilterRule(column="val_num", operator=FilterOperator.EQUALS, value=50)])

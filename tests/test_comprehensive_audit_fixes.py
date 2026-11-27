@@ -326,7 +326,7 @@ def test_c8_xml_option_b_hardening_and_resilience(tmp_path: Path):
     assert recs[0]["COR"] == "C1"
     assert recs[0]["IMPORTO_NOMINALE_TOTALE"] == 0.0
     assert recs[0]["ELEMENTO_DI_AIUTO_TOTALE"] == -500.25
-    assert recs[0]["SETTORE_ATTIVITA"] == "A.01"  # sub_tag not in row preserves first seen
+    assert recs[0]["SETTORE_ATTIVITA"] == "A.01 | B.02"
 
     # Truncated malformed XML must raise XMLSyntaxError instead of silent truncation
     bad_xml = tmp_path / "bad.xml"

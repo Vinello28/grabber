@@ -1084,3 +1084,88 @@ L'obiettivo è:
 
 
 
+
+---
+
+## Task 40: Codici con zeri iniziali verificati su tutti i valori (non su campioni)
+
+### Problema (riprodotto)
+L'inferenza dei tipi CSV è basata su campioni: lo sniffer DuckDB legge 100k righe, gli hint di `_detect_csv_format_hints` la testa del file più 16 punti sparsi. Un solo codice `01234567890` alla riga 123.457 su 300k fa dedurre `BIGINT` e diventa `1234567890`. Il cast riesce senza errori, quindi il widening sugli errori di conversione non scatta e la perdita è **silenziosa**. In più, per le colonne testuali, la classificazione logica NUMERIC usa 1000 righe: un codice può finire con filtri e somme numeriche anche se il dato fisico è intatto (CSV, Parquet, XML indicizzato).
+
+### Principio
+- **Tipo fisico** (rischio di perdita dati, solo CSV, l'unico formato in cui il tipo lo deduciamo noi): verificato su **tutti** i valori con una sola scansione vettoriale DuckDB (`all_varchar=true`, regex `^\s*0[0-9]+\s*$` su tutte le colonne). Misurato: 0,25 s su 0,8 GB / 15M righe.
+- **Tipo logico** (solo UI/filtri, tutti i formati): una colonna con almeno un valore zero-padded non è mai NUMERIC. La verifica è esatta: una query sulle sole colonne VARCHAR candidate NUMERIC.
+
+### Piano
+- [x] 1. **Test che falliscono** (`tests/test_data_integrity_regression.py`):
+  - CSV 300k righe, un solo zero iniziale lontano da testa/punti campionati, nome colonna generico → `VARCHAR`, valore `01234567890` preservato in query **ed** export **e** cache Parquet (`index_csv_dataset`).
+  - Stessa colonna → `data_type != NUMERIC`.
+  - Parquet con colonna VARCHAR numerica e un solo zero-padded oltre la riga 1000 → non NUMERIC.
+  - Nessuna regressione: colonna numerica vera (`'0'`, `'0.5'`, date `01/02/2020`) resta numerica/data.
+- [x] 2. `src/adapters/type_utils.py`:
+  - `find_zero_padded_columns(conn, source_sql, columns) -> set[str]`: un'unica query `bool_or(regexp_matches(CAST(col AS VARCHAR), ...))` per colonna.
+  - `classify_duckdb_type(..., zero_padded: bool = False)`: con `True` salta il ramo "testo numerico".
+  - `build_column_metas(...)`: helper condiviso che sostituisce i tre loop duplicati describe→classify→`ColumnMeta` (CSV, Parquet, XML) e applica il guard logico.
+  - Bump `CSV_READER_VERSION` → `csv-strict-v3`: le cache Parquet costruite col vecchio lettore possono contenere zeri già persi e vanno ricostruite.
+- [x] 3. `src/adapters/csv_adapter.py`:
+  - `build_sql_source` calcola (con cache per sorgente + dialetto) l'insieme `zero_padded_columns` via scansione completa `all_varchar` e lo forza `VARCHAR`. Ogni percorso di lettura CSV (connect, widening, `index_csv_dataset`) diventa sicuro per costruzione.
+  - Rimuovere il controllo zeri iniziali a campione in `_detect_csv_format_hints` (sostituito dal controllo esatto; resta il rilevamento dei decimali).
+  - Insieme separato da `forced_varchar_columns`, così il messaggio UI "valori non numerici (N/D)" non si mescola ai codici.
+- [x] 4. `parquet_adapter.py`, `xml_adapter.py` (ramo cache): usare `build_column_metas` col guard logico. Nel ramo XML il guard vale anche dopo `_infer_field_type`.
+- [x] 5. Verifica: pytest completo, ruff, mypy, benchmark scansione su file ~1 GB, diff comportamento vs `HEAD` sullo scenario riprodotto.
+- [x] 6. Review (subagent code-reviewer) + sezione Review qui sotto.
+
+### Fuori scopo (proposto a parte)
+- Appiattimento generico XML (attributi, sotto-alberi) e parole chiave italiane in `_infer_field_type`.
+- Parquet forniti dall'utente con codici già salvati come interi: gli zeri sono persi a monte, non recuperabili.
+
+---
+
+## Task 41: Audit Integrità Scientifica (Swarm 5 Agenti) & Remediation 3 Fasi
+
+### Piano
+- [x] **Audit `/swarm` in sola lettura**: verifica delle modifiche recenti e dell'intera pipeline su CSV, XML, Parquet, QueryBuilder, DuckDBEngine e UI per validità accademica ed export Stata.
+- [x] **Fase 1 — Correttivi bloccanti per validità scientifica**:
+  - [x] `query_builder.py` & `type_utils.py`: `numeric_text_expr` con supporto `locale='eu'` (`'1.000'` -> `1000.0`), numeri US (`'1,234.56'`), valute/NBSP, rifiuto `NaN`/`Inf`/`1e500`, exact `HUGEINT` per ID >53 bit su `VARCHAR`, ordinamento numerico/data su colonne testuali, validazione `normalize_numeric_text` su separatori multipli non migliaia (`192.168.1.1`) e `-€`, `date_text_expr` per `dd/mm/yyyy` su `VARCHAR` senza fallthrough a `TEXT` e fix `BETWEEN`/`TIMESTAMPTZ`/`TIME`.
+  - [x] `csv_adapter.py` & `type_utils.py`: scansione full-file `all_varchar` estesa a float tardivi (`DOUBLE`, previene arrotondamento silenzioso a `BIGINT`), ID `>=19` cifre, formattazione `eu_numeric`, invalidazione `_header_names_cache` su firma file, `utf-8-sig` su BOM quotati, estrazione nomi colonna con `"` in `extract_csv_conversion_error_column`, bounds di memoria/spill sulle connessioni helper, fallback encoding `cp1252` tardivo e `is_code_like_column` (`P_IVA`, `ID_CODICE`).
+  - [x] `xml_adapter.py`: validazione rigorosa `manifest.json` (`has_valid_cache`), cleanup chunk su `XMLSyntaxError` (picklable in multiprocessing), protezione `is_code_like_column` e `CATEGORICAL` in `build_column_metas`, rilevamento record tag singolo vs wrapper.
+  - [x] `duckdb_engine.py`: `PRAGMA preserve_insertion_order=true` + tie-breaker deterministico per paginazione >250k righe, retry widening in `connect_dataset`, conteggi esatti vs stime (`row_count_is_estimated`), invalidazione automatica cache su modifiche file su disco e persistenza `widened_columns` in `manifest.json`.
+- [x] **Fase 2 — Affidabilità Export Stata & Fedeltà UI**:
+  - [x] `query_builder.py` & `duckdb_engine.py`: export atomico (`.tmp` + `os.replace`), opzione `force_quote_text=True` (`FORCE_QUOTE`) per preservare zeri iniziali in Stata, sanitizzazione `HUGEINT` e `NaN`/`Inf` JSON (RFC 8259).
+  - [x] `export_panel.py`, `filter_battery.py`, `aggregations.py`, `data_viewer.py`, `state_manager.py`, `cache_controls.py`, `dataset_selector.py`, `app.py`: blocco export con filtri non validi, banner condivisi `widened_columns` e `dataset_warnings`, suggerimento comando Stata `import delimited` con `stringcols(...)`, avviso esplicito di troncamento in `aggregations.py` + esportazione completa senza `LIMIT`, pulizia risultati stale su errori/cambio filtri/svuotamento cache.
+- [x] **Fase 3 — Hardening CSV/XML/Query & Regression Testing**:
+  - [x] `xml_adapter.py`: appiattimento generico sotto-alberi non-RNA, commenti/mixed-content (`itertext`), attributi `@`, tag fratelli ripetuti senza sovrascritture distruttive, somma importi RNA italiani (`1.234,56`) e protezione `FILE_SOURCE`.
+  - [x] `detector.py` & `query_builder.py`: separazione `.csv`/`.tsv`, avvisi su formati misti/sottocartelle, firma directory con file e symlink, `CONTAINS` con frasi esatte tra virgolette (`"Mario Rossi"`, `"Rossi, Mario"`), `IN_LIST` numerico e blocco quantificatori possessivi RE2 (`a++`, `(?>abc)`).
+  - [x] Suite di regressione estesa in `tests/test_data_integrity_regression.py` + `pytest`, `ruff`, `mypy` + rebuild bundle desktop macOS (`dist/Grabber.app`).
+
+### Review (Task 41)
+- **Pytest**: `187 passed, 13 skipped in 10.28s` (`39 passed` in `tests/test_data_integrity_regression.py`; i 13 skipped riguardano dataset locali opzionali non presenti nel repo).
+- **Ruff**: `All checks passed!` (0 errori).
+- **MyPy**: `Success: no issues found in 33 source files`.
+
+---
+
+## Task 42 — Audit `/swarm` Integrità Dati Scientifici, Correzione Completa e Validazione End-to-End
+
+### Plan & Checklist
+- [x] **Audit `/swarm` multi-prospettiva (`csv-type-auditor`, `xml-auditor`, `query-sql-auditor`, `engine-export-auditor`, `ui-e2e-auditor`)**: mappati e verificati tutti i gap residui su ingestion CSV/Parquet/XML, SQL query builder, engine/export e UI/Stata.
+- [x] **Fase 1 — Ingestion CSV, Detector & Parquet (`src/core/models.py`, `src/adapters/type_utils.py`, `src/adapters/csv_adapter.py`, `src/adapters/detector.py`, `src/adapters/parquet_adapter.py`)**:
+  - [x] Bump `CSV_READER_VERSION = "csv-strict-v5"`, disambiguazione colonne codice vs variabili economico-finanziarie (`is_code_like_column` / `is_ambiguous_code_column`) e blocco conversione a `DataType.CATEGORICAL` per colonne codice (`CODICE_ATECO`, `PIVA`, `CAP`, `COD_*`).
+  - [x] Esclusione della promozione EU da singolo punto (`1.200..1.209`) in CSV `;`, controllo globale `< 90%` numerico per colonne `VARCHAR` (`find_non_numeric_varchar_columns`), rilevamento esteso notazione scientifica / partial-dot, escape `\"`, multi-file con delimitatori/encoding misti, persistenza e ripristino completo dei tratti in `manifest.json`.
+  - [x] Rimozione limiti prematuri firma directory (`100_000`), correzione filtri glob su parent nascosti, statistiche dirette per directory Parquet.
+- [x] **Fase 2 — Parser XML/RNA (`src/adapters/xml_adapter.py`)**:
+  - [x] `detect_record_tag` resiliente a header/wrapper annidati (`hard_max_events = 200_000`), namespace stripping, deferimento root-homonym e skip file solo-metadati senza bloccare singoli record validi.
+  - [x] `_flatten_element` completo su sotto-alberi RNA + generici con concatenazione multivalore (` | `), somma esatta `Decimal(prec=50)` senza troncamenti e `None` su input malformati, fix tail mixed-content e guardia post-indicizzazione per `DATA_SOURCE` / ID >2⁵³ / ATECO.
+- [x] **Fase 3 — QueryBuilder, Engine, Export & UI (`src/engine/query_builder.py`, `src/engine/duckdb_engine.py`, `src/ui/**`)**:
+  - [x] Precisione `HUGEINT`/`UHUGEINT`/interi ≥ 2⁵³ in `VARCHAR`, quantizzazione/filtro scale-safe per `DECIMAL(P, S)` (`_build_decimal_predicate`), validazione regex tramite RE2 DuckDB (`_probe_duckdb_regex`), `TIME` validation, `ORDER BY`/`MIN`/`MAX` cronologici su date `VARCHAR`, `parse_search_tokens` per apostrofi interni (`'O'Malley'`).
+  - [x] Indicizzazione atomica CSV->Parquet (`.parquet.tmp` + fallback `cp1252`), rilevamento file aggiunti in vista aperta (`ensure_view_exists`), `hugeint_modes` in export (`SUM(BIGINT)` numerico in JSON/CSV quando entro 2⁵³ e fallback stringa in Parquet oltre `DECIMAL(38, 0)`).
+  - [x] UI: avvisi integrità in tab Schema e Distinct, blocco esecuzione/export aggregazioni in presenza di filtri non validi, `_df_to_stata_safe_csv`, comando Stata con compound quotes, `maxquotedrows(unlimited)` e `stringcols(...)` per colonne codice e interi `|v| > 2^53`.
+- [x] **Fase 4 — Suite di Regressione, Verifiche Statiche e Bundle `dist/Grabber.app`**:
+  - [x] Aggiornato test multivalore XML in `tests/test_comprehensive_audit_fixes.py` ed estesa `tests/test_data_integrity_regression.py` con 6 nuove suite end-to-end.
+  - [x] Ricompilato `dist/Grabber.app` via `build_executable.py` e verificato avvio live `--serve`.
+
+### Review (Task 42)
+- **Ruff** (`.venv/bin/ruff check .`): `All checks passed!` (0 errori).
+- **MyPy** (`.venv/bin/mypy src desktop_entrypoint.py run.py build_executable.py`): `Success: no issues found in 33 source files`.
+- **Pytest** (`.venv/bin/pytest -v --tb=short`): **`193 passed, 13 skipped in 13.00s`** (0 failed; i 13 skip riguardano dataset locali/stress opzionali non presenti nel repository).
+- **Bundle macOS** (`dist/Grabber.app`, `247M`): ricompilato cleanly (`[OK] Build completata con successo!`); verificato avvio `--serve` in background con `GET /_stcore/health` HTTP `200` (`ok`), `GET /` HTTP `200` e terminazione pulita senza processi residui.

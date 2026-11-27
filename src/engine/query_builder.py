@@ -7,11 +7,16 @@ vectorized SQL expressions with type safety and escaping.
 from __future__ import annotations
 
 import datetime
+import functools
 import re
+import threading
 from dataclasses import replace
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation, localcontext
 from typing import Any
 
+import duckdb
+
+from src.adapters.type_utils import normalize_numeric_text as _normalize_numeric_text
 from src.core.models import (
     AggregationFunc,
     BooleanOperator,
@@ -22,10 +27,48 @@ from src.core.models import (
     QuerySpec,
 )
 
-_RE2_UNSUPPORTED_PATTERN = re.compile(r"(?<!\\)\(\?[=!<]|(?<!\\)\\[1-9]")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$")
+_TIME_RE = re.compile(r"^\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$")
 
+# SQL regexes for text-stored numeric parsing (used in numeric_text_expr)
+_EU_THOUS_ANY_SQL_RE = r"[-+]?(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+)(?:,\d+)?"
+_EU_STRICT_SQL_RE = r"[-+]?(?:[1-9]\d{0,2}(?:\.\d{3}){2,}|(?:[1-9]\d{0,2}(?:\.\d{3})+|\d+),\d+)"
+_US_THOUS_SQL_RE = r"[-+]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?"
+_PLAIN_NUM_SQL_RE = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+
+# Python numeric literal bounds
+_EXACT_INT_STR_RE = re.compile(r"^[+-]?\d+$")
+_DOUBLE_OVERFLOW_BOUND = Decimal("1e308")
+_MAX_EXACT_DOUBLE_INT = Decimal(2**53)
+_HUGEINT_MIN = Decimal("-170141183460469231731687303715884105728")
+_HUGEINT_MAX = Decimal("170141183460469231731687303715884105727")
+_UHUGEINT_MAX = Decimal("340282366920938463463374607431768211455")
+_DECIMAL38_6_MAX = Decimal("99999999999999999999999999999999")
+_NATIVE_EXACT_INT_BASES = frozenset({
+    "TINYINT", "SMALLINT", "INTEGER", "INT", "INT1", "INT2", "INT4", "INT8",
+    "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UINT", "UBIGINT", "UHUGEINT",
+})
+_FLOAT_BASES = frozenset({"DOUBLE", "FLOAT", "FLOAT4", "FLOAT8", "REAL"})
+_DECIMAL_BASES = frozenset({"DECIMAL", "NUMERIC"})
+_DECIMAL_TYPE_RE = re.compile(r"^(?:DECIMAL|NUMERIC)\s*(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?$")
+
+_REGEX_PROBE_LOCK = threading.Lock()
+_REGEX_PROBE_CONN: duckdb.DuckDBPyConnection | None = None
+
+
+@functools.lru_cache(maxsize=512)
+def _probe_duckdb_regex(pattern: str) -> bool:
+    """Verify regex syntax directly against DuckDB's RE2 engine."""
+    global _REGEX_PROBE_CONN
+    with _REGEX_PROBE_LOCK:
+        if _REGEX_PROBE_CONN is None:
+            _REGEX_PROBE_CONN = duckdb.connect(database=":memory:")
+        try:
+            _REGEX_PROBE_CONN.execute("SELECT regexp_matches('', ?)", [pattern]).fetchall()
+            return True
+        except duckdb.Error:
+            return False
 
 class QueryBuilder:
     """Compiles domain QuerySpec objects into DuckDB SQL."""
@@ -70,43 +113,144 @@ class QueryBuilder:
         return f"{base_sql} {op_kw} '{prefix}{esc_sql}{suffix}'"
 
     @staticmethod
-    def _format_numeric_literal(raw: Any) -> str | None:
-        """Parse finite numeric input preserving 64-bit integer and decimal precision."""
+    def _numeric_text_cast_expr(col_sql: str, locale: str | None, target_type: str) -> str:
+        """Build localized text-to-number CASE expression targeting DOUBLE or DECIMAL(38, 6)."""
+        cleaned = (
+            f"TRIM(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(CAST({col_sql} AS VARCHAR), "
+            f"chr(160), ''), ' ', ''), '''', ''), '€', ''), '$', ''), '£', ''))"
+        )
+        if locale == "eu":
+            raw_expr = (
+                f"CASE "
+                f"WHEN regexp_full_match({cleaned}, '{_EU_THOUS_ANY_SQL_RE}') "
+                f"THEN TRY_CAST(REPLACE(REPLACE({cleaned}, '.', ''), ',', '.') AS {target_type}) "
+                f"WHEN regexp_full_match({cleaned}, '{_PLAIN_NUM_SQL_RE}') "
+                f"THEN TRY_CAST({cleaned} AS {target_type}) "
+                f"END"
+            )
+        else:
+            raw_expr = (
+                f"CASE "
+                f"WHEN regexp_full_match({cleaned}, '{_EU_STRICT_SQL_RE}') "
+                f"THEN TRY_CAST(REPLACE(REPLACE({cleaned}, '.', ''), ',', '.') AS {target_type}) "
+                f"WHEN regexp_full_match({cleaned}, '{_US_THOUS_SQL_RE}') "
+                f"THEN TRY_CAST(REPLACE({cleaned}, ',', '') AS {target_type}) "
+                f"WHEN regexp_full_match({cleaned}, '{_PLAIN_NUM_SQL_RE}') "
+                f"THEN TRY_CAST({cleaned} AS {target_type}) "
+                f"END"
+            )
+        return raw_expr
+
+    @staticmethod
+    def numeric_text_expr(col_sql: str, locale: str | None = None) -> str:
+        """Numeric value of a text column, rejecting non-finite strings ('nan', 'inf', '1e500').
+
+        When `locale == 'eu'`, dot-grouped thousands without decimals ('1.000') are read as 1000.0
+        before falling back to plain numbers. Otherwise unambiguous EU ('1.000.000', '1.234,56'),
+        US ('1,234.56', '1,000,000'), and plain dot numbers are supported. Currency symbols, spaces,
+        and non-breaking spaces are stripped; unparseable values ('N/D') yield NULL.
+        """
+        raw_expr = QueryBuilder._numeric_text_cast_expr(col_sql, locale, "DOUBLE")
+        return f"NULLIF(NULLIF({raw_expr}, 'inf'::DOUBLE), '-inf'::DOUBLE)"
+
+    @staticmethod
+    def numeric_text_decimal_expr(col_sql: str, locale: str | None = None) -> str:
+        """Exact DECIMAL(38, 6) representation of localized text numbers for high-precision comparisons."""
+        return QueryBuilder._numeric_text_cast_expr(col_sql, locale, "DECIMAL(38, 6)")
+
+    @staticmethod
+    def date_text_expr(col_sql: str, kind: str = "DATE") -> str:
+        """Parse date/timestamp values stored as VARCHAR, supporting ISO and Italian dd/mm/yyyy formats."""
+        txt = f"TRIM(CAST({col_sql} AS VARCHAR))"
+        if kind == "DATE":
+            return (
+                f"COALESCE(TRY_CAST({txt} AS DATE), "
+                f"CAST(TRY_STRPTIME({txt}, ['%d/%m/%Y', '%d-%m-%Y', '%Y/%m/%d', "
+                f"'%d/%m/%Y %H:%M:%S', '%d/%m/%Y %H:%M', '%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M']) AS DATE))"
+            )
+        if kind == "TIMESTAMPTZ":
+            return (
+                f"COALESCE(TRY_CAST({txt} AS TIMESTAMPTZ), "
+                f"CAST(TRY_STRPTIME({txt}, ['%d/%m/%Y %H:%M:%S', '%d/%m/%Y %H:%M', '%d/%m/%Y', "
+                f"'%d-%m-%Y %H:%M:%S', '%d-%m-%Y %H:%M', '%d-%m-%Y', '%Y-%m-%d %H:%M']) AS TIMESTAMPTZ))"
+            )
+        return (
+            f"COALESCE(TRY_CAST({txt} AS TIMESTAMP), "
+            f"TRY_STRPTIME({txt}, ['%d/%m/%Y %H:%M:%S', '%d/%m/%Y %H:%M', '%d/%m/%Y', "
+            f"'%d-%m-%Y %H:%M:%S', '%d-%m-%Y %H:%M', '%d-%m-%Y', '%Y-%m-%d %H:%M']))"
+        )
+
+    @staticmethod
+    def normalize_numeric_text(raw: Any, locale: str | None = None) -> str | None:
+        """Normalize a user-typed number to plain dot-decimal notation."""
+        return _normalize_numeric_text(raw, locale=locale)
+
+    @staticmethod
+    def _format_numeric_literal(
+        raw: Any,
+        *,
+        native_type: str = "",
+        locale: str | None = None,
+    ) -> str | None:
+        """Parse finite numeric input preserving 64-bit/128-bit integer and decimal precision."""
         if isinstance(raw, bool):
             return None
-        s = str(raw).strip()
-        if not s:
+        normalized = QueryBuilder.normalize_numeric_text(raw, locale=locale)
+        if normalized is None:
             return None
-        # Support European comma decimal when unambiguous (no dot also present)
-        if "," in s and "." not in s:
-            s = s.replace(",", ".")
-        try:
-            dec = Decimal(s)
-        except InvalidOperation:
-            return None
-        if not dec.is_finite():
-            return None
-
-        # Preserve exact representation for large integers (> 2^53) or exact decimals that float rounds
-        if dec == dec.to_integral_value() and abs(dec) > Decimal(2**53):
-            return format(dec.to_integral_value(), "f")
-        try:
-            flt = float(dec)
-            if not (flt == flt and abs(flt) != float("inf")):
+        base_nt = (native_type or "").strip().upper().split("(", 1)[0].strip()
+        with localcontext() as ctx:
+            ctx.prec = 80
+            try:
+                dec = Decimal(normalized)
+            except InvalidOperation:
                 return None
-            # Check if float round-trips cleanly to the same Decimal value
-            if Decimal(str(flt)) == dec.normalize():
-                return str(flt)
-        except (OverflowError, ValueError, InvalidOperation):
-            pass
-        norm = format(dec.normalize(), "f")
-        return norm
+            if not dec.is_finite():
+                return None
+
+            if dec == dec.to_integral_value():
+                is_large = abs(dec) >= _MAX_EXACT_DOUBLE_INT
+                if base_nt == "UHUGEINT":
+                    if dec < 0 or dec > _UHUGEINT_MAX:
+                        return None
+                elif base_nt in _FLOAT_BASES:
+                    if abs(dec) > _DOUBLE_OVERFLOW_BOUND:
+                        return None
+                elif dec < _HUGEINT_MIN or dec > _HUGEINT_MAX:
+                    return None
+
+                if is_large or base_nt in _NATIVE_EXACT_INT_BASES or base_nt in _DECIMAL_BASES:
+                    return format(dec.to_integral_value(), "f")
+                try:
+                    flt = float(dec)
+                    if flt == flt and abs(flt) != float("inf"):
+                        return str(flt)
+                except (OverflowError, ValueError):
+                    pass
+                return format(dec.to_integral_value(), "f")
+
+            if abs(dec) > _DOUBLE_OVERFLOW_BOUND:
+                return None
+            dec_norm = dec.normalize()
+            sig_digits = len(dec_norm.as_tuple().digits)
+            if base_nt in _DECIMAL_BASES or sig_digits > 15:
+                return format(dec_norm, "f")
+            try:
+                flt = float(dec)
+                if not (flt == flt and abs(flt) != float("inf")):
+                    return None
+                if Decimal(str(flt)) == dec_norm:
+                    return str(flt)
+            except (OverflowError, ValueError, InvalidOperation):
+                pass
+            return format(dec_norm, "f")
 
     @staticmethod
     def _parse_date_or_ts_literal(raw: Any) -> tuple[str, str] | None:
-        """Parse date/datetime object or ISO date/timestamp string."""
+        """Parse date/datetime object or ISO date/timestamp string (preserving timezone offsets)."""
         if isinstance(raw, datetime.datetime):
-            return ("TIMESTAMP", raw.isoformat(sep=" ", timespec="seconds"))
+            kind = "TIMESTAMPTZ" if raw.tzinfo is not None else "TIMESTAMP"
+            return (kind, raw.isoformat(sep=" "))
         if isinstance(raw, datetime.date):
             return ("DATE", raw.isoformat())
         s = str(raw).strip()
@@ -117,9 +261,11 @@ class QueryBuilder:
             except ValueError:
                 return None
         if _ISO_TIMESTAMP_RE.match(s):
-            iso_norm = s.replace("T", " ").rstrip("Z")
             try:
-                datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+                dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+                iso_norm = s.replace("T", " ")
+                if dt.tzinfo is not None:
+                    return ("TIMESTAMPTZ", iso_norm)
                 return ("TIMESTAMP", iso_norm)
             except ValueError:
                 return None
@@ -138,22 +284,30 @@ class QueryBuilder:
 
     @staticmethod
     def is_valid_duckdb_regex(pattern: str) -> bool:
-        """Validate regex against both Python syntax and DuckDB RE2 unsupported extensions."""
-        if not pattern or _RE2_UNSUPPORTED_PATTERN.search(pattern):
+        """Validate regex directly against DuckDB's RE2 engine."""
+        if not pattern:
             return False
-        try:
-            re.compile(pattern)
-            return True
-        except re.error:
-            return False
+        return _probe_duckdb_regex(str(pattern))
+
+    @staticmethod
+    def _find_closing_quote(raw: str, open_idx: int, close_ch: str) -> int:
+        n = len(raw)
+        pos = open_idx + 1
+        while True:
+            cand = raw.find(close_ch, pos)
+            if cand == -1:
+                return -1
+            if cand + 1 == n or raw[cand + 1].isspace() or raw[cand + 1] == ",":
+                return cand
+            pos = cand + 1
 
     @staticmethod
     def parse_search_tokens(text: str) -> list[str]:
         """
         Extract search tokens from raw input text.
-        If the text contains commas, splits by comma (allowing multi-word phrases as single tokens).
-        Otherwise, splits by whitespace.
-        Strips straight quotes ("" and '') and smart/curly quotes (“”‘’«»`) and whitespace from each token.
+        Preserves explicitly quoted phrases ("Mario Rossi", "Rossi, Mario") as single atomic tokens.
+        Unquoted segments split by comma if unquoted commas exist, otherwise by whitespace.
+        Strips outer quote pairs and whitespace from each token while keeping internal apostrophes (O'Malley).
         """
         if not text:
             return []
@@ -161,17 +315,65 @@ class QueryBuilder:
         if not raw:
             return []
 
-        quote_chars = '"\'“”‘’«»`'
-        stripped_raw = raw.strip(quote_chars).strip()
-        if not stripped_raw:
-            return []
+        quote_pairs: dict[str, str] = {
+            '"': '"',
+            "'": "'",
+            "“": "”",
+            "‘": "’",
+            "«": "»",
+            "`": "`",
+        }
+        # First detect whether there are any commas outside balanced quoted phrases
+        has_unquoted_comma = False
+        i = 0
+        n = len(raw)
+        while i < n:
+            ch = raw[i]
+            at_boundary = i == 0 or raw[i - 1].isspace() or raw[i - 1] == ","
+            if at_boundary and ch in quote_pairs:
+                end_idx = QueryBuilder._find_closing_quote(raw, i, quote_pairs[ch])
+                if end_idx != -1:
+                    i = end_idx + 1
+                    continue
+            if ch == ",":
+                has_unquoted_comma = True
+                break
+            i += 1
 
-        parts = stripped_raw.split(",") if "," in stripped_raw else stripped_raw.split()
         tokens: list[str] = []
-        for p in parts:
-            token = p.strip().strip(quote_chars).strip()
-            if token:
-                tokens.append(token)
+        buf: list[str] = []
+        i = 0
+        while i < n:
+            ch = raw[i]
+            if (i == 0 or raw[i - 1].isspace() or raw[i - 1] == ",") and ch in quote_pairs:
+                end_idx = QueryBuilder._find_closing_quote(raw, i, quote_pairs[ch])
+                if end_idx != -1:
+                    if buf:
+                        seg = "".join(buf).strip()
+                        if seg:
+                            tokens.append(seg)
+                        buf.clear()
+                    quoted = raw[i + 1 : end_idx].strip()
+                    if quoted:
+                        tokens.append(quoted)
+                    i = end_idx + 1
+                    continue
+
+            is_sep = (ch == ",") if has_unquoted_comma else ch.isspace()
+            if is_sep:
+                if buf:
+                    seg = "".join(buf).strip()
+                    if seg:
+                        tokens.append(seg)
+                    buf.clear()
+            else:
+                buf.append(ch)
+            i += 1
+
+        if buf:
+            seg = "".join(buf).strip()
+            if seg:
+                tokens.append(seg)
         return tokens
 
     @classmethod
@@ -297,21 +499,67 @@ class QueryBuilder:
             return ""
 
     @classmethod
+    def collect_ignored_filters(
+        cls,
+        spec: QuerySpec,
+        schema_columns: list[ColumnMeta] | None = None,
+    ) -> list[str]:
+        """Describe filter rules (or punctuation-only global search) that cannot be compiled into SQL."""
+        col_type_map = {c.name: c for c in schema_columns} if schema_columns else {}
+        if spec.filter_groups and any(g.rules for g in spec.filter_groups):
+            rules: list[FilterRule] = [r for g in spec.filter_groups for r in g.rules]
+        else:
+            rules = list(spec.filters or [])
+        ignored: list[str] = []
+        if spec.global_search and spec.global_search.strip() and not cls.parse_search_tokens(spec.global_search):
+            ignored.append(f"Ricerca rapida {spec.global_search.strip()!r}")
+        for f in rules:
+            if f.operator in (FilterOperator.IS_NULL, FilterOperator.IS_NOT_NULL):
+                continue
+            val = f.value
+            val_to = f.value_to
+            val_empty = val is None or (isinstance(val, str) and not val.strip()) or (
+                isinstance(val, (list, tuple, set)) and len(val) == 0
+            )
+            to_empty = val_to is None or (isinstance(val_to, str) and not val_to.strip())
+            if f.operator == FilterOperator.BETWEEN:
+                if isinstance(val, (list, tuple)) and len(val) == 2:
+                    pass
+                elif val_empty and to_empty:
+                    continue
+            elif val_empty:
+                continue
+
+            meta = col_type_map.get(f.column)
+            pred = cls._build_filter_predicate(
+                f,
+                cls.quote_ident(f.column),
+                is_numeric=meta.is_numeric() if meta else False,
+                has_native_numeric=meta.has_native_numeric_type() if meta else False,
+                col_meta=meta,
+            )
+            if pred is None:
+                op_label = f.operator.value if hasattr(f.operator, "value") else str(f.operator)
+                shown = f"{val!r} – {val_to!r}" if (f.operator == FilterOperator.BETWEEN and val_to is not None) else repr(val)
+                ignored.append(f"{f.column} {op_label} {shown}")
+        return ignored
+
+    @classmethod
     def build_human_readable_filter_summary(cls, spec: QuerySpec) -> str | None:
         """Generate a clear, human-readable Italian natural language explanation of active filters."""
         parts: list[str] = []
 
         if spec.global_search and spec.global_search.strip():
             gs_tokens = cls.parse_search_tokens(spec.global_search.strip())
-            gs_logic = "E" if spec.global_search_logic == BooleanOperator.AND else "O"
-            if len(gs_tokens) > 1:
-                quoted_gs = [f'"{t}"' for t in gs_tokens]
-                joined_gs = f" {gs_logic} ".join(quoted_gs)
-                gs_summary = f"Ricerca rapida [{joined_gs}]"
-            else:
-                clean_gs = spec.global_search.strip()
-                gs_summary = f'Ricerca rapida "{clean_gs}"'
-            parts.append(gs_summary)
+            if gs_tokens:
+                gs_logic = "E" if spec.global_search_logic == BooleanOperator.AND else "O"
+                if len(gs_tokens) > 1:
+                    quoted_gs = [f'"{t}"' for t in gs_tokens]
+                    joined_gs = f" {gs_logic} ".join(quoted_gs)
+                    gs_summary = f"Ricerca rapida [{joined_gs}]"
+                else:
+                    gs_summary = f'Ricerca rapida "{gs_tokens[0]}"'
+                parts.append(gs_summary)
 
         def _is_active_rule(r: FilterRule) -> bool:
             if r.operator in (FilterOperator.IS_NULL, FilterOperator.IS_NOT_NULL):
@@ -336,7 +584,7 @@ class QueryBuilder:
                     quoted_t = [f'"{t}"' for t in tokens]
                     joined_t = f" {term_op} ".join(quoted_t)
                     return f"{col} contiene ({joined_t})"
-                return f'{col} contiene "{val}"'
+                return f'{col} contiene "{tokens[0] if tokens else val}"'
             if f.operator == FilterOperator.NOT_CONTAINS:
                 tokens = cls.parse_search_tokens(val)
                 term_op = "O" if f.term_logic == BooleanOperator.OR else "E"
@@ -344,12 +592,16 @@ class QueryBuilder:
                     quoted_t = [f'"{t}"' for t in tokens]
                     joined_t = f" {term_op} ".join(quoted_t)
                     return f"{col} non contiene ({joined_t})"
-                return f'{col} non contiene "{val}"'
+                return f'{col} non contiene "{tokens[0] if tokens else val}"'
             if f.operator == FilterOperator.STARTS_WITH:
                 return f'{col} inizia con "{val}"'
             if f.operator == FilterOperator.ENDS_WITH:
                 return f'{col} finisce con "{val}"'
             if f.operator == FilterOperator.BETWEEN:
+                if f.value_to is not None:
+                    return f"{col} tra {val} e {f.value_to}"
+                if isinstance(f.value, (list, tuple)) and len(f.value) == 2:
+                    return f"{col} tra {f.value[0]} e {f.value[1]}"
                 return f"{col} tra {val} e {f.value_to}"
             if f.operator == FilterOperator.GT:
                 return f"{col} > {val}"
@@ -389,7 +641,7 @@ class QueryBuilder:
             if group_summaries:
                 fg_op = " E " if spec.filter_group_logic == BooleanOperator.AND else " OPPURE "
                 filters_summary = (
-                    group_summaries[0] if len(group_summaries) == 1 else fg_op.join(group_summaries)
+                    group_summaries[0] if len(group_summaries) == 1 else f"({fg_op.join(group_summaries)})"
                 )
         elif spec.filters:
             rule_summaries = [rule_to_str(r) for r in spec.filters if _is_active_rule(r)]
@@ -406,6 +658,193 @@ class QueryBuilder:
             return None
         return " E ".join(parts)
 
+    @staticmethod
+    def _strip_matching_outer_quotes(raw_str: str) -> str:
+        """Strip balanced outer quote pairs without breaking strings with inner quotes like '\"ACME\" Srl'."""
+        pairs = {('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"), ("«", "»"), ("`", "`")}
+        s = raw_str.strip()
+        while len(s) >= 2 and (s[0], s[-1]) in pairs:
+            inner = s[1:-1].strip()
+            if not inner:
+                return raw_str
+            s = inner
+        return s
+
+    @classmethod
+    def _varchar_exact_int_expr(cls, col_sql: str) -> str:
+        """Parse ONLY strict integer strings in VARCHAR to HUGEINT (never rounds fractional decimals)."""
+        trimmed = f"TRIM(CAST({col_sql} AS VARCHAR))"
+        return f"CASE WHEN regexp_full_match({trimmed}, '^[+-]?[0-9]+$') THEN TRY_CAST({trimmed} AS HUGEINT) END"
+
+    @classmethod
+    def _has_large_int_literal(cls, *num_lits: str) -> bool:
+        with localcontext() as ctx:
+            ctx.prec = 80
+            return any(
+                _EXACT_INT_STR_RE.match(lit) and abs(Decimal(lit)) >= _MAX_EXACT_DOUBLE_INT
+                for lit in num_lits
+            )
+
+    @classmethod
+    def _varchar_numeric_lhs(
+        cls,
+        col_sql: str,
+        has_native_numeric: bool,
+        col_meta: ColumnMeta | None,
+        *num_lits: str,
+    ) -> str:
+        """Return SQL numeric expression for predicate LHS, preserving >=53-bit integers on VARCHAR columns."""
+        if has_native_numeric:
+            return col_sql
+        if num_lits and all(_EXACT_INT_STR_RE.match(lit) for lit in num_lits) and cls._has_large_int_literal(*num_lits):
+            return cls._varchar_exact_int_expr(col_sql)
+        locale = col_meta.numeric_locale if col_meta else None
+        return cls.numeric_text_expr(col_sql, locale=locale)
+
+    @staticmethod
+    def _parse_decimal_ps(native_type: str) -> tuple[int, int] | None:
+        m = _DECIMAL_TYPE_RE.match((native_type or "").strip().upper())
+        if not m:
+            return None
+        if m.group(1) is None:
+            return (18, 3)
+        p = int(m.group(1))
+        s = int(m.group(2)) if m.group(2) is not None else 0
+        if not (1 <= p <= 38 and 0 <= s <= p):
+            return None
+        return (p, s)
+
+    @classmethod
+    def _build_decimal_predicate(
+        cls,
+        col_sql: str,
+        op: FilterOperator,
+        num_lits: list[str],
+        p: int,
+        s: int,
+        *,
+        has_none: bool = False,
+    ) -> str:
+        """Build scale- and precision-safe predicates on DECIMAL(P, S) without widening DuckDB scale."""
+        with localcontext() as ctx:
+            ctx.prec = 80
+            quantum = Decimal(10) ** (-s)
+            max_val = (Decimal(10) ** (p - s)) - quantum
+            min_val = -max_val
+
+            def _fmt(d: Decimal) -> str:
+                return f"CAST('{format(d.quantize(quantum), 'f')}' AS DECIMAL({p}, {s}))"
+
+            def _is_exact(d: Decimal) -> bool:
+                return min_val <= d <= max_val and d == d.quantize(quantum)
+
+            if op == FilterOperator.EQUALS:
+                d = Decimal(num_lits[0])
+                return f"{col_sql} = {_fmt(d)}" if _is_exact(d) else "FALSE"
+
+            if op == FilterOperator.NOT_EQUALS:
+                d = Decimal(num_lits[0])
+                return f"{col_sql} IS DISTINCT FROM {_fmt(d)}" if _is_exact(d) else "TRUE"
+
+            if op in (FilterOperator.IN_LIST, FilterOperator.NOT_IN_LIST):
+                exact_lits = [_fmt(d) for lit in num_lits if _is_exact(d := Decimal(lit))]
+                if op == FilterOperator.IN_LIST:
+                    parts: list[str] = []
+                    if exact_lits:
+                        parts.append(f"{col_sql} IN ({', '.join(exact_lits)})")
+                    if has_none:
+                        parts.append(f"{col_sql} IS NULL")
+                    if not parts:
+                        return "FALSE"
+                    return parts[0] if len(parts) == 1 else f"({' OR '.join(parts)})"
+                if not exact_lits:
+                    return f"{col_sql} IS NOT NULL" if has_none else "TRUE"
+                if has_none:
+                    return f"({col_sql} IS NOT NULL AND {col_sql} NOT IN ({', '.join(exact_lits)}))"
+                return f"({col_sql} IS NULL OR {col_sql} NOT IN ({', '.join(exact_lits)}))"
+
+            if op in (FilterOperator.GT, FilterOperator.GTE):
+                d = Decimal(num_lits[0])
+                exact = d == d.quantize(quantum)
+                d_eff = (d + quantum) if (op == FilterOperator.GT and exact) else d.quantize(quantum, rounding=ROUND_CEILING)
+                if d_eff > max_val:
+                    return "FALSE"
+                if d_eff <= min_val:
+                    return f"{col_sql} IS NOT NULL"
+                return f"{col_sql} >= {_fmt(d_eff)}"
+
+            if op in (FilterOperator.LT, FilterOperator.LTE):
+                d = Decimal(num_lits[0])
+                exact = d == d.quantize(quantum)
+                d_eff = (d - quantum) if (op == FilterOperator.LT and exact) else d.quantize(quantum, rounding=ROUND_FLOOR)
+                if d_eff < min_val:
+                    return "FALSE"
+                if d_eff >= max_val:
+                    return f"{col_sql} IS NOT NULL"
+                return f"{col_sql} <= {_fmt(d_eff)}"
+
+            # BETWEEN (caller guarantees lo_d <= hi_d)
+            lo = Decimal(num_lits[0]).quantize(quantum, rounding=ROUND_CEILING)
+            hi = Decimal(num_lits[1]).quantize(quantum, rounding=ROUND_FLOOR)
+            if lo > hi or lo > max_val or hi < min_val:
+                return "FALSE"
+            lo = max(lo, min_val)
+            hi = min(hi, max_val)
+            return f"{col_sql} BETWEEN {_fmt(lo)} AND {_fmt(hi)}"
+
+    @classmethod
+    def _build_varchar_range_or_cmp(
+        cls,
+        col_sql: str,
+        col_meta: ColumnMeta | None,
+        op_sql: str,
+        *num_lits: str,
+    ) -> str:
+        """Build exact range/inequality SQL on VARCHAR numeric columns when >=53-bit integers are involved."""
+        locale = col_meta.numeric_locale if col_meta else None
+        exact_int = cls._varchar_exact_int_expr(col_sql)
+        with localcontext() as ctx:
+            ctx.prec = 80
+            fits_dec38 = all(abs(Decimal(lit)) <= _DECIMAL38_6_MAX for lit in num_lits)
+        non_int_expr = (
+            cls.numeric_text_decimal_expr(col_sql, locale=locale)
+            if fits_dec38
+            else cls.numeric_text_expr(col_sql, locale=locale)
+        )
+        if op_sql == "BETWEEN":
+            int_cmp = f"({exact_int} BETWEEN {num_lits[0]} AND {num_lits[1]})"
+            dec_cmp = f"({non_int_expr} BETWEEN {num_lits[0]} AND {num_lits[1]})"
+        else:
+            int_cmp = f"({exact_int} {op_sql} {num_lits[0]})"
+            dec_cmp = f"({non_int_expr} {op_sql} {num_lits[0]})"
+        return f"CASE WHEN {exact_int} IS NOT NULL THEN {int_cmp} ELSE {dec_cmp} END"
+
+    @classmethod
+    def _build_order_by_clause(
+        cls,
+        order_by: list[tuple[str, bool]],
+        col_type_map: dict[str, ColumnMeta],
+        agg_aliases: set[str] | None = None,
+    ) -> str:
+        """Compile ORDER BY clause using numeric/date parsing for text-stored numeric/date columns."""
+        order_items = []
+        aliases = agg_aliases or set()
+        for col, asc in order_by:
+            direction = "ASC" if asc else "DESC"
+            quoted = cls.quote_ident(col)
+            meta = None if col in aliases else col_type_map.get(col)
+            nt_up = (meta.native_type or "").upper() if meta is not None else ""
+            if meta is not None and meta.is_numeric() and not meta.has_native_numeric_type():
+                expr = cls.numeric_text_expr(quoted, locale=meta.numeric_locale)
+                order_items.append(f"{expr} {direction} NULLS LAST")
+            elif meta is not None and meta.data_type == DataType.DATE and (
+                not nt_up or any(t in nt_up for t in ("VARCHAR", "TEXT", "STRING", "CHAR", "BPCHAR"))
+            ):
+                order_items.append(f"{cls.date_text_expr(quoted, kind='TIMESTAMP')} {direction} NULLS LAST")
+            else:
+                order_items.append(f"{quoted} {direction}")
+        return " ORDER BY " + ", ".join(order_items)
+
     @classmethod
     def _build_filter_predicate(
         cls,
@@ -421,6 +860,7 @@ class QueryBuilder:
         val = f.value
         dtype = col_meta.data_type if col_meta is not None else (DataType.NUMERIC if is_numeric else DataType.TEXT)
         native_type = (col_meta.native_type or "").upper() if col_meta is not None else ""
+        locale = col_meta.numeric_locale if col_meta is not None else None
 
         # Nullability checks
         if op == FilterOperator.IS_NULL:
@@ -432,8 +872,29 @@ class QueryBuilder:
                 return f"{col_sql} IS NOT NULL"
             return f"({col_sql} IS NOT NULL AND TRIM(CAST({col_sql} AS VARCHAR)) != '')"
 
-        if val is None or (isinstance(val, str) and not val.strip()):
+        if (val is None or (isinstance(val, str) and not val.strip())) and not (
+            op == FilterOperator.BETWEEN and f.value_to is not None
+        ):
             return None
+        if isinstance(val, (list, tuple, set)) and op not in (
+            FilterOperator.IN_LIST,
+            FilterOperator.NOT_IN_LIST,
+            FilterOperator.BETWEEN,
+        ):
+            return None
+
+        def _date_lhs(kind: str) -> str:
+            if kind == "TIME" and native_type.startswith("TIME") and "TIMESTAMP" not in native_type:
+                return col_sql
+            if kind == "DATE" and "DATE" in native_type and "TIME" not in native_type:
+                return col_sql
+            if kind == "TIMESTAMP" and "TIMESTAMP" in native_type and "TZ" not in native_type and "TIME ZONE" not in native_type:
+                return col_sql
+            if kind == "TIMESTAMPTZ" and ("TIMESTAMPTZ" in native_type or "TIME ZONE" in native_type):
+                return col_sql
+            if not native_type or any(t in native_type for t in ("VARCHAR", "TEXT", "CHAR", "STRING")):
+                return cls.date_text_expr(col_sql, kind)
+            return f"TRY_CAST({col_sql} AS {kind})"
 
         # Categorical / Multi-value IN_LIST and NOT_IN_LIST (handled before string stripping)
         if op in (FilterOperator.IN_LIST, FilterOperator.NOT_IN_LIST):
@@ -446,8 +907,9 @@ class QueryBuilder:
                 bool_strs = []
                 for item in non_null_items:
                     parsed_b = cls._parse_bool_literal(item)
-                    if parsed_b is not None:
-                        bool_strs.append("'true'" if parsed_b else "'false'")
+                    if parsed_b is None:
+                        return None
+                    bool_strs.append("'true'" if parsed_b else "'false'")
                 if not bool_strs and not has_none:
                     return None
                 if op == FilterOperator.IN_LIST:
@@ -462,6 +924,59 @@ class QueryBuilder:
                 if has_none:
                     return f"({col_sql} IS NOT NULL AND LOWER(CAST({col_sql} AS VARCHAR)) NOT IN ({', '.join(bool_strs)}))"
                 return f"({col_sql} IS NULL OR LOWER(CAST({col_sql} AS VARCHAR)) NOT IN ({', '.join(bool_strs)}))"
+
+            if is_numeric:
+                num_lits: list[str] = []
+                for item in non_null_items:
+                    lit = cls._format_numeric_literal(item, native_type=native_type, locale=locale)
+                    if lit is None:
+                        return None
+                    num_lits.append(lit)
+                if not num_lits and not has_none:
+                    return None
+                if has_native_numeric and (dec_ps := cls._parse_decimal_ps(native_type)) is not None:
+                    return cls._build_decimal_predicate(
+                        col_sql, op, num_lits, dec_ps[0], dec_ps[1], has_none=has_none
+                    )
+                if not has_native_numeric and num_lits:
+                    with localcontext() as ctx:
+                        ctx.prec = 80
+                        large_int_lits = [
+                            x for x in num_lits if _EXACT_INT_STR_RE.match(x) and abs(Decimal(x)) >= _MAX_EXACT_DOUBLE_INT
+                        ]
+                    other_lits = [x for x in num_lits if x not in large_int_lits]
+                    if large_int_lits and other_lits:
+                        int_lhs = cls._varchar_exact_int_expr(col_sql)
+                        num_lhs = cls.numeric_text_expr(col_sql, locale=locale)
+                        if op == FilterOperator.IN_LIST:
+                            parts = [
+                                f"{int_lhs} IN ({', '.join(large_int_lits)})",
+                                f"{num_lhs} IN ({', '.join(other_lits)})",
+                            ]
+                            if has_none:
+                                parts.append(f"{col_sql} IS NULL")
+                            return f"({' OR '.join(parts)})"
+                        neg_int = f"({int_lhs} IS NULL OR {int_lhs} NOT IN ({', '.join(large_int_lits)}))"
+                        neg_num = f"({num_lhs} IS NULL OR {num_lhs} NOT IN ({', '.join(other_lits)}))"
+                        if has_none:
+                            return f"({col_sql} IS NOT NULL AND {neg_int} AND {neg_num})"
+                        return f"({neg_int} AND {neg_num})"
+
+                lhs = cls._varchar_numeric_lhs(col_sql, has_native_numeric, col_meta, *num_lits)
+                if op == FilterOperator.IN_LIST:
+                    parts = []
+                    if num_lits:
+                        parts.append(f"{lhs} IN ({', '.join(num_lits)})")
+                    if has_none:
+                        parts.append(f"{col_sql} IS NULL")
+                    return parts[0] if len(parts) == 1 else f"({' OR '.join(parts)})"
+                if not num_lits:
+                    return f"{col_sql} IS NOT NULL"
+                if has_none:
+                    if has_native_numeric:
+                        return f"({col_sql} IS NOT NULL AND {lhs} NOT IN ({', '.join(num_lits)}))"
+                    return f"({col_sql} IS NOT NULL AND ({lhs} IS NULL OR {lhs} NOT IN ({', '.join(num_lits)})))"
+                return f"({lhs} IS NULL OR {lhs} NOT IN ({', '.join(num_lits)}))"
 
             esc_items = [f"'{cls.escape_str_literal(str(item))}'" for item in non_null_items]
             if not esc_items and not has_none:
@@ -500,7 +1015,7 @@ class QueryBuilder:
                 return f"{lhs} = {bool_sql}"
             return f"{lhs} IS DISTINCT FROM {bool_sql}"
 
-        # Date / Timestamp comparisons & equality
+        # Date / Timestamp / Time comparisons & equality
         if dtype == DataType.DATE and op in (
             FilterOperator.EQUALS,
             FilterOperator.NOT_EQUALS,
@@ -510,12 +1025,29 @@ class QueryBuilder:
             FilterOperator.LTE,
             FilterOperator.BETWEEN,
         ):
-            def _date_lhs(kind: str) -> str:
-                if kind == "DATE" and "DATE" in native_type and "TIME" not in native_type:
-                    return col_sql
-                if kind == "TIMESTAMP" and "TIMESTAMP" in native_type:
-                    return col_sql
-                return f"TRY_CAST({col_sql} AS {kind})"
+            is_time_col = native_type.startswith("TIME") and "TIMESTAMP" not in native_type
+
+            def _parse_temporal(raw_t: Any) -> tuple[str, str] | None:
+                if is_time_col:
+                    s_t = str(raw_t).strip()
+                    if _TIME_RE.match(s_t):
+                        try:
+                            datetime.time.fromisoformat(s_t)
+                            return ("TIME", s_t)
+                        except ValueError:
+                            return None
+                    return None
+                return cls._parse_date_or_ts_literal(raw_t)
+
+            def _temporal_sort_key(kind: str, iso_s: str) -> Any:
+                if kind == "TIME":
+                    return datetime.time.fromisoformat(iso_s)
+                if kind == "DATE":
+                    return datetime.datetime.fromisoformat(iso_s)
+                dt = datetime.datetime.fromisoformat(iso_s.replace("Z", "+00:00"))
+                if dt.tzinfo is not None:
+                    return dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+                return dt
 
             if op == FilterOperator.BETWEEN:
                 if f.value_to is not None:
@@ -524,18 +1056,31 @@ class QueryBuilder:
                     raw_min, raw_max = val[0], val[1]
                 else:
                     return None
-                p_min = cls._parse_date_or_ts_literal(raw_min)
-                p_max = cls._parse_date_or_ts_literal(raw_max)
+                p_min = _parse_temporal(raw_min)
+                p_max = _parse_temporal(raw_max)
                 if p_min is None or p_max is None:
                     return None
-                kind = "TIMESTAMP" if "TIMESTAMP" in (p_min[0], p_max[0]) else "DATE"
-                iso_min, iso_max = p_min[1], p_max[1]
-                if iso_min > iso_max:
-                    iso_min, iso_max = iso_max, iso_min
+                k_min, iso_min = p_min
+                k_max, iso_max = p_max
+                if _temporal_sort_key(k_min, iso_min) > _temporal_sort_key(k_max, iso_max):
+                    k_min, iso_min, k_max, iso_max = k_max, iso_max, k_min, iso_min
+                if is_time_col:
+                    kind = "TIME"
+                elif "TIMESTAMPTZ" in (k_min, k_max):
+                    kind = "TIMESTAMPTZ"
+                elif "TIMESTAMP" in (k_min, k_max):
+                    kind = "TIMESTAMP"
+                else:
+                    kind = "DATE"
+                if kind in ("TIMESTAMP", "TIMESTAMPTZ"):
+                    if k_min == "DATE":
+                        iso_min = f"{iso_min} 00:00:00"
+                    if k_max == "DATE":
+                        iso_max = f"{iso_max} 23:59:59.999999"
                 lhs = _date_lhs(kind)
                 return f"{lhs} BETWEEN {kind} '{cls.escape_str_literal(iso_min)}' AND {kind} '{cls.escape_str_literal(iso_max)}'"
 
-            parsed_dt = cls._parse_date_or_ts_literal(val)
+            parsed_dt = _parse_temporal(val)
             if parsed_dt is not None:
                 kind, iso_val = parsed_dt
                 lhs = _date_lhs(kind)
@@ -545,13 +1090,11 @@ class QueryBuilder:
                 if op == FilterOperator.NOT_EQUALS:
                     return f"{lhs} IS DISTINCT FROM {lit}"
                 return f"{lhs} {op_val} {lit}"
-            if op in (FilterOperator.GT, FilterOperator.GTE, FilterOperator.LT, FilterOperator.LTE):
-                return None
+            return None
 
-        # Strip outer quotes and whitespace for text operations (keep literal single/double quote searches if stripping empties it)
+        # Strip only balanced outer quote pairs for text operations
         raw_str = str(val).strip()
-        stripped_val = raw_str.strip('"\'“”‘’«»`').strip()
-        clean_val = stripped_val if stripped_val else raw_str
+        clean_val = cls._strip_matching_outer_quotes(raw_str)
 
         # Text matching
         if op == FilterOperator.CONTAINS:
@@ -597,36 +1140,41 @@ class QueryBuilder:
 
         if op == FilterOperator.EQUALS:
             if is_numeric:
-                num_lit = cls._format_numeric_literal(val)
+                num_lit = cls._format_numeric_literal(val, native_type=native_type, locale=locale)
                 if num_lit is None:
                     return None
-                if has_native_numeric:
-                    return f"{col_sql} = {num_lit}"
-                return f"TRY_CAST({col_sql} AS DOUBLE) = {num_lit}"
+                if has_native_numeric and (dec_ps := cls._parse_decimal_ps(native_type)) is not None:
+                    return cls._build_decimal_predicate(col_sql, op, [num_lit], dec_ps[0], dec_ps[1])
+                lhs = cls._varchar_numeric_lhs(col_sql, has_native_numeric, col_meta, num_lit)
+                return f"{lhs} = {num_lit}"
             esc = cls.escape_str_literal(clean_val.lower() if not f.case_sensitive else clean_val)
             base = f"CAST({col_sql} AS VARCHAR)" if f.case_sensitive else f"LOWER(CAST({col_sql} AS VARCHAR))"
             return f"{base} = '{esc}'"
 
         if op == FilterOperator.NOT_EQUALS:
             if is_numeric:
-                num_lit = cls._format_numeric_literal(val)
+                num_lit = cls._format_numeric_literal(val, native_type=native_type, locale=locale)
                 if num_lit is None:
                     return None
-                if has_native_numeric:
-                    return f"{col_sql} IS DISTINCT FROM {num_lit}"
-                return f"TRY_CAST({col_sql} AS DOUBLE) IS DISTINCT FROM {num_lit}"
+                if has_native_numeric and (dec_ps := cls._parse_decimal_ps(native_type)) is not None:
+                    return cls._build_decimal_predicate(col_sql, op, [num_lit], dec_ps[0], dec_ps[1])
+                lhs = cls._varchar_numeric_lhs(col_sql, has_native_numeric, col_meta, num_lit)
+                return f"{lhs} IS DISTINCT FROM {num_lit}"
             esc = cls.escape_str_literal(clean_val.lower() if not f.case_sensitive else clean_val)
             base = f"CAST({col_sql} AS VARCHAR)" if f.case_sensitive else f"LOWER(CAST({col_sql} AS VARCHAR))"
             return f"({col_sql} IS NULL OR {base} != '{esc}')"
 
         # Numeric comparisons
         if op in (FilterOperator.GT, FilterOperator.GTE, FilterOperator.LT, FilterOperator.LTE):
-            num_lit = cls._format_numeric_literal(val)
+            num_lit = cls._format_numeric_literal(val, native_type=native_type, locale=locale)
             if num_lit is None:
                 return None
-            if has_native_numeric:
-                return f"{col_sql} {op_val} {num_lit}"
-            return f"TRY_CAST({col_sql} AS DOUBLE) {op_val} {num_lit}"
+            if has_native_numeric and (dec_ps := cls._parse_decimal_ps(native_type)) is not None:
+                return cls._build_decimal_predicate(col_sql, op, [num_lit], dec_ps[0], dec_ps[1])
+            if not has_native_numeric and cls._has_large_int_literal(num_lit):
+                return cls._build_varchar_range_or_cmp(col_sql, col_meta, op_val, num_lit)
+            lhs = cls._varchar_numeric_lhs(col_sql, has_native_numeric, col_meta, num_lit)
+            return f"{lhs} {op_val} {num_lit}"
 
         if op == FilterOperator.BETWEEN:
             if f.value_to is not None:
@@ -635,16 +1183,22 @@ class QueryBuilder:
                 raw_min, raw_max = val[0], val[1]
             else:
                 return None
-            min_lit = cls._format_numeric_literal(raw_min)
-            max_lit = cls._format_numeric_literal(raw_max)
+            min_lit = cls._format_numeric_literal(raw_min, native_type=native_type, locale=locale)
+            max_lit = cls._format_numeric_literal(raw_max, native_type=native_type, locale=locale)
             if min_lit is None or max_lit is None:
                 return None
-            if Decimal(min_lit) > Decimal(max_lit):
-                min_lit, max_lit = max_lit, min_lit
-            if has_native_numeric:
-                return f"{col_sql} BETWEEN {min_lit} AND {max_lit}"
-            return f"TRY_CAST({col_sql} AS DOUBLE) BETWEEN {min_lit} AND {max_lit}"
+            with localcontext() as ctx:
+                ctx.prec = 80
+                if Decimal(min_lit) > Decimal(max_lit):
+                    min_lit, max_lit = max_lit, min_lit
+            if has_native_numeric and (dec_ps := cls._parse_decimal_ps(native_type)) is not None:
+                return cls._build_decimal_predicate(col_sql, op, [min_lit, max_lit], dec_ps[0], dec_ps[1])
+            if not has_native_numeric and cls._has_large_int_literal(min_lit, max_lit):
+                return cls._build_varchar_range_or_cmp(col_sql, col_meta, "BETWEEN", min_lit, max_lit)
+            lhs = cls._varchar_numeric_lhs(col_sql, has_native_numeric, col_meta, min_lit, max_lit)
+            return f"{lhs} BETWEEN {min_lit} AND {max_lit}"
 
+        _ = locale
         return None
 
     @classmethod
@@ -674,11 +1228,8 @@ class QueryBuilder:
 
         # Ordering
         if spec.order_by:
-            order_items = []
-            for col, asc in spec.order_by:
-                direction = "ASC" if asc else "DESC"
-                order_items.append(f"{cls.quote_ident(col)} {direction}")
-            query += " ORDER BY " + ", ".join(order_items)
+            col_type_map = {c.name: c for c in schema_columns} if schema_columns else {}
+            query += cls._build_order_by_clause(spec.order_by, col_type_map)
 
         # Pagination
         if spec.limit is not None:
@@ -708,8 +1259,10 @@ class QueryBuilder:
                 select_parts.append(quoted)
                 group_by_parts.append(quoted)
 
+        agg_aliases: set[str] = set()
         if spec.aggregations:
             for agg in spec.aggregations:
+                agg_aliases.add(agg.display_alias)
                 alias_quoted = cls.quote_ident(agg.display_alias)
                 col_meta = col_type_map.get(agg.column)
                 expr = cls._build_agg_expr(agg.func, agg.column, col_meta=col_meta)
@@ -726,11 +1279,7 @@ class QueryBuilder:
 
         if include_order_by:
             if spec.order_by:
-                order_items = []
-                for col, asc in spec.order_by:
-                    direction = "ASC" if asc else "DESC"
-                    order_items.append(f"{cls.quote_ident(col)} {direction}")
-                query += " ORDER BY " + ", ".join(order_items)
+                query += cls._build_order_by_clause(spec.order_by, col_type_map, agg_aliases=agg_aliases)
             elif spec.aggregations:
                 # Default order by first aggregation DESC
                 first_agg_alias = cls.quote_ident(spec.aggregations[0].display_alias)
@@ -763,14 +1312,26 @@ class QueryBuilder:
         if func_enum == AggregationFunc.COUNT_DISTINCT:
             return f"COUNT(DISTINCT {col_quoted})"
         is_native_num = col_meta is not None and col_meta.has_native_numeric_type()
+        locale = col_meta.numeric_locale if col_meta is not None else None
+        num_expr = col_quoted if is_native_num else cls.numeric_text_expr(col_quoted, locale=locale)
         if func_enum == AggregationFunc.SUM:
-            return f"SUM({col_quoted})" if is_native_num else f"SUM(TRY_CAST({col_quoted} AS DOUBLE))"
+            return f"SUM({num_expr})"
         if func_enum == AggregationFunc.AVG:
-            return f"AVG({col_quoted})" if is_native_num else f"AVG(TRY_CAST({col_quoted} AS DOUBLE))"
+            return f"AVG({num_expr})"
+        # MIN/MAX on numbers or dates stored as text must compare numerically / chronologically,
+        # not alphabetically ("999" > "1500000", "31/12/2023" > "09/02/2024", "N/D").
+        nt_up = (col_meta.native_type or "").upper() if col_meta is not None else ""
+        is_text_storage = not nt_up or any(t in nt_up for t in ("VARCHAR", "TEXT", "STRING", "CHAR", "BPCHAR"))
+        if col_meta is not None and col_meta.is_numeric():
+            minmax_expr = num_expr
+        elif col_meta is not None and col_meta.data_type == DataType.DATE and is_text_storage:
+            minmax_expr = cls.date_text_expr(col_quoted, kind="TIMESTAMP")
+        else:
+            minmax_expr = col_quoted
         if func_enum == AggregationFunc.MIN:
-            return f"MIN({col_quoted})"
+            return f"MIN({minmax_expr})"
         if func_enum == AggregationFunc.MAX:
-            return f"MAX({col_quoted})"
+            return f"MAX({minmax_expr})"
         raise ValueError(f"Funzione di aggregazione non supportata: {func!r}")
 
     @classmethod
@@ -795,6 +1356,55 @@ class QueryBuilder:
         return f"SELECT COUNT(*) FROM {table_ref} {where_clause}".strip()
 
     @classmethod
+    def sanitize_export_select(
+        cls,
+        inner_select: str,
+        describe_rows: list[tuple[Any, ...]],
+        export_format: str,
+        hugeint_modes: dict[str, str] | None = None,
+    ) -> tuple[str, list[str]]:
+        """Wrap an export SELECT to preserve HUGEINT precision, make JSON RFC-8259 valid, and list text cols."""
+        fmt = export_format.lower().strip()
+        proj_parts: list[str] = []
+        text_cols: list[str] = []
+        needs_wrap = False
+        modes = hugeint_modes or {}
+
+        for row in describe_rows:
+            col_name = str(row[0])
+            native = str(row[1]).upper()
+            q = cls.quote_ident(col_name)
+            base = native.split("(", 1)[0].strip()
+
+            if "VARCHAR" in native or base in ("TEXT", "STRING", "CHAR", "BPCHAR"):
+                text_cols.append(col_name)
+
+            if base in ("HUGEINT", "UHUGEINT"):
+                needs_wrap = True
+                mode = modes.get(col_name)
+                if mode == "bigint":
+                    proj_parts.append(f"CAST({q} AS BIGINT) AS {q}")
+                elif fmt == "parquet":
+                    if mode == "varchar":
+                        proj_parts.append(f"CAST({q} AS VARCHAR) AS {q}")
+                    else:
+                        proj_parts.append(f"COALESCE(TRY_CAST({q} AS DECIMAL(38, 0)), NULL) AS {q}")
+                else:
+                    proj_parts.append(f"CAST({q} AS VARCHAR) AS {q}")
+                    if fmt == "csv":
+                        text_cols.append(col_name)
+            elif fmt == "json" and base in ("DOUBLE", "FLOAT", "FLOAT4", "FLOAT8", "REAL"):
+                needs_wrap = True
+                proj_parts.append(f"CASE WHEN isfinite({q}) THEN {q} ELSE NULL END AS {q}")
+            else:
+                proj_parts.append(q)
+
+        if needs_wrap and proj_parts:
+            wrapped = f"SELECT {', '.join(proj_parts)} FROM ({inner_select}) AS __grabber_export"
+            return wrapped, list(dict.fromkeys(text_cols))
+        return inner_select, list(dict.fromkeys(text_cols))
+
+    @classmethod
     def build_export_query(
         cls,
         table_ref: str,
@@ -802,6 +1412,7 @@ class QueryBuilder:
         output_path: str,
         export_format: str = "csv",
         schema_columns: list[ColumnMeta] | None = None,
+        force_quote_text: bool = False,
     ) -> str:
         """
         Build an out-of-core COPY query for direct streaming export to disk.
@@ -815,9 +1426,49 @@ class QueryBuilder:
         inner_select = cls.build_select_query(table_ref, export_spec, schema_columns)
         clean_out = cls.escape_str_literal(output_path)
 
+        text_cols: list[str] = []
+        if schema_columns and not (spec.group_by_columns or spec.aggregations):
+            col_map = {c.name: c for c in schema_columns}
+            projected_names = spec.selected_columns or [c.name for c in schema_columns]
+            pseudo_describe = [
+                (name, col_map[name].native_type if name in col_map else "VARCHAR")
+                for name in projected_names
+            ]
+            inner_select, text_cols = cls.sanitize_export_select(inner_select, pseudo_describe, fmt)
+        elif schema_columns and (spec.group_by_columns or spec.aggregations):
+            col_map = {c.name: c for c in schema_columns}
+            agg_describe: list[tuple[str, str]] = []
+            for col in spec.group_by_columns or []:
+                meta = col_map.get(col)
+                agg_describe.append((col, meta.native_type if meta is not None else "VARCHAR"))
+            for agg in spec.aggregations or []:
+                fn = agg.func if isinstance(agg.func, AggregationFunc) else AggregationFunc(str(agg.func).strip().lower())
+                if fn in (AggregationFunc.COUNT, AggregationFunc.COUNT_DISTINCT):
+                    nt = "BIGINT"
+                elif fn == AggregationFunc.AVG:
+                    nt = "DOUBLE"
+                elif fn == AggregationFunc.SUM:
+                    meta = col_map.get(agg.column)
+                    base = (meta.native_type or "").upper().split("(", 1)[0].strip() if meta else ""
+                    nt = "HUGEINT" if base in _NATIVE_EXACT_INT_BASES else "DOUBLE"
+                else:
+                    meta = col_map.get(agg.column)
+                    nt = meta.native_type if (meta and meta.has_native_numeric_type()) else (
+                        "DOUBLE" if (meta and meta.is_numeric()) else (meta.native_type if meta else "VARCHAR")
+                    )
+                agg_describe.append((agg.display_alias, nt))
+            if agg_describe:
+                inner_select, text_cols = cls.sanitize_export_select(inner_select, agg_describe, fmt)
+
         if fmt == "parquet":
             return f"COPY ({inner_select}) TO '{clean_out}' (FORMAT PARQUET, COMPRESSION ZSTD)"
         elif fmt == "json":
             return f"COPY ({inner_select}) TO '{clean_out}' (FORMAT JSON, ARRAY true)"
         else:
+            if force_quote_text and text_cols:
+                quoted_cols = ", ".join(cls.quote_ident(c) for c in text_cols)
+                return (
+                    f"COPY ({inner_select}) TO '{clean_out}' "
+                    f"WITH (FORMAT CSV, HEADER true, DELIMITER ',', FORCE_QUOTE ({quoted_cols}))"
+                )
             return f"COPY ({inner_select}) TO '{clean_out}' WITH (FORMAT CSV, HEADER true, DELIMITER ',')"

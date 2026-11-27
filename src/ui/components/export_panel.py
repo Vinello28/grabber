@@ -20,6 +20,7 @@ from src.core.models import (
     QuerySpec,
 )
 from src.engine.duckdb_engine import DuckDBEngine
+from src.ui.state_manager import render_data_integrity_notices
 
 
 def _default_export_dir() -> Path:
@@ -27,6 +28,22 @@ def _default_export_dir() -> Path:
     if downloads.exists():
         return downloads
     return Path.home()
+
+
+def _format_stata_path(path_str: str) -> str:
+    """Quote a file path for Stata using compound quotes when quotes or special chars appear."""
+    if any(ch in path_str for ch in ('"', "$", "`")):
+        return f'`"{path_str}"\''
+    return f'"{path_str}"'
+
+
+def _build_stata_import_cmd(path_str: str, str_indices: list[str]) -> str:
+    """Build a Stata `import delimited` command preserving string codes, long IDs, and multiline cells."""
+    quoted_path = _format_stata_path(path_str)
+    return (
+        f'import delimited {quoted_path}, varnames(1) bindquote(strict) maxquotedrows(unlimited) '
+        f'encoding("UTF-8") stringcols({" ".join(str_indices)}) clear'
+    )
 
 
 @st.fragment
@@ -90,6 +107,15 @@ def render_export_panel(
             return
 
     st.success(f"🎯 **{total_matching:,} record** selezionati e pronti per l'esportazione.")
+    render_data_integrity_notices(engine, schema)
+
+    ignored_filters = st.session_state.get("ignored_filter_labels") or []
+    if ignored_filters:
+        st.error(
+            "🚫 **Esportazione bloccata**: sono presenti filtri non validi o incompleti che NON vengono "
+            "applicati alla query (" + "; ".join(f"`{lbl}`" for lbl in ignored_filters) + "). "
+            "Correggi o rimuovi queste condizioni prima di esportare il dataset."
+        )
 
     if total_matching == 0:
         st.warning("Nessun record corrisponde ai filtri selezionati. Modifica i filtri per esportare i dati.")
@@ -133,9 +159,62 @@ def render_export_panel(
             key="export_path_input",
         )
 
-    current_export_fp = f"{spec.get_base_query_fingerprint()}|{ext}"
+    stata_quote_text = False
+    if ext == "csv":
+        stata_quote_text = st.checkbox(
+            "Modalità compatibile Stata / Excel (racchiudi tra virgolette tutte le colonne testo e i codici)",
+            value=True,
+            key="export_stata_quote_text",
+            help=(
+                "Protegge P.IVA, CAP e codici numerici come testo nel CSV esportato; "
+                "in Stata usa comunque stringcols(...) su import delimited per evitare conversioni automatiche."
+            ),
+        )
+        exported_cols = selected_cols or schema.column_names
+        col_by_name = {c.name: c for c in schema.columns}
+        str_indices: list[str] = []
+        numeric_as_str_cols: list[str] = []
+        for idx, col_name in enumerate(exported_cols):
+            meta = col_by_name.get(col_name)
+            if meta is None:
+                continue
+            native_up = (meta.native_type or "").upper()
+            if (
+                meta.is_text()
+                or "VARCHAR" in native_up
+                or "HUGEINT" in native_up
+                or getattr(meta, "has_large_int_ids", False)
+            ):
+                str_indices.append(str(idx + 1))
+                if meta.is_numeric():
+                    numeric_as_str_cols.append(col_name)
+        if str_indices:
+            with st.expander("📐 Comando consigliato per Stata (import delimited)", expanded=False):
+                st.caption(
+                    "In Stata `import delimited` può convertire in numeri le colonne di soli numeri con zeri iniziali "
+                    "o arrotondare ID oltre 15 cifre (`double`). Specifica `stringcols(...)` per preservarli:"
+                )
+                sample_out = str(export_path or default_path).strip() or default_path
+                st.code(
+                    _build_stata_import_cmd(sample_out, str_indices),
+                    language="stata",
+                )
+                if numeric_as_str_cols:
+                    st.caption(
+                        "Nota: le colonne numeriche lette come testo ("
+                        + ", ".join(f"`{c}`" for c in numeric_as_str_cols)
+                        + ") verranno importate come stringa in Stata (usa `destring` dopo la pulizia di eventuali 'N/D' o separatori europei)."
+                    )
 
-    if st.button("🚀 Avvia Esportazione Streaming su Disco", type="primary", use_container_width=True):
+    files_sig = getattr(engine, "_current_files_sig", "") or ""
+    current_export_fp = f"{files_sig}|{spec.get_base_query_fingerprint()}|{ext}|{int(stata_quote_text)}"
+
+    if st.button(
+        "🚀 Avvia Esportazione Streaming su Disco",
+        type="primary",
+        use_container_width=True,
+        disabled=bool(ignored_filters),
+    ):
         raw_out = str(export_path or "").strip()
         if not raw_out:
             st.error("Inserisci un percorso di salvataggio valido.")
@@ -153,6 +232,7 @@ def render_export_panel(
                 else:
                     progress_bar = st.progress(0.0)
                     status_msg = st.empty()
+                    widened_before = list(getattr(engine, "widened_columns", []) or [])
                     with st.spinner(f"Esportazione streaming in corso in {export_fmt}..."):
                         try:
                             resolved_target.parent.mkdir(parents=True, exist_ok=True)
@@ -165,6 +245,7 @@ def render_export_panel(
                                 str(resolved_target),
                                 export_format=ext,
                                 progress_callback=_on_export_progress,
+                                force_quote_text=stata_quote_text,
                             )
                             file_size_mb = os.path.getsize(resolved_target) / (1024 * 1024)
                             st.session_state["last_export_path"] = str(resolved_target)
@@ -173,6 +254,9 @@ def render_export_panel(
                             st.session_state["last_export_fmt"] = ext
                             st.session_state["last_export_fingerprint"] = current_export_fp
                             status_msg.empty()
+                            widened_after = list(getattr(engine, "widened_columns", []) or [])
+                            if widened_after != widened_before:
+                                st.rerun()
                         except Exception as e:
                             status_msg.error(f"Errore durante l'esportazione: {e}")
 

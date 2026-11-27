@@ -16,6 +16,7 @@ from src.core.models import (
     QuerySpec,
 )
 from src.engine.duckdb_engine import DuckDBEngine
+from src.ui.state_manager import render_data_integrity_notices
 
 
 def _reset_page_callback() -> None:
@@ -177,10 +178,14 @@ def render_data_viewer(
         st.session_state["current_page"] = 1
         st.session_state["page_num_input"] = 1
 
+    render_data_integrity_notices(engine, schema)
+
     # Status banner
     cache_badge = " ⚡ *(da cache risultati)*" if getattr(result, "from_cache", False) else ""
+    count_prefix = "~" if getattr(result, "is_estimated_count", False) else ""
+    count_suffix = " (stimate)" if getattr(result, "is_estimated_count", False) else ""
     st.info(
-        f"**Risultati trovati:** `{total_rows:,}` righe corrispondenti  |  "
+        f"**Risultati trovati:** `{count_prefix}{total_rows:,}{count_suffix}` righe corrispondenti  |  "
         f"**Tempo esecuzione:** `{result.execution_time_seconds * 1000:.1f} ms`{cache_badge}  |  "
         f"**Pagina:** `{current_page} di {total_pages}`"
     )

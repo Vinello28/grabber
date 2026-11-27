@@ -108,6 +108,8 @@ class ColumnMeta:
     unique_count_estimate: int | None = None
     min_val: Any | None = None
     max_val: Any | None = None
+    numeric_locale: str | None = None  # 'eu' for Italian/EU thousands/comma-decimal VARCHAR columns
+    has_large_int_ids: bool = False  # True when native integer column holds |v| > 2^53 (unsafe as Stata/JSON float64)
 
     def is_numeric(self) -> bool:
         return self.data_type == DataType.NUMERIC
@@ -144,6 +146,7 @@ class DatasetSchema:
     total_size_bytes: int | None = None
     table_identifier: str = "dataset"
     file_count: int = 1
+    row_count_is_estimated: bool = False
 
     @property
     def column_names(self) -> list[str]:
@@ -281,6 +284,7 @@ class QueryResult:
     _df: Any = None
     _rows: list[list[Any]] | None = None
     from_cache: bool = False
+    is_estimated_count: bool = False
 
     def __init__(
         self,
@@ -292,6 +296,7 @@ class QueryResult:
         df: Any = None,
         table: Any = None,
         from_cache: bool = False,
+        is_estimated_count: bool = False,
     ) -> None:
         self.columns = columns
         self.total_matching_rows = total_matching_rows
@@ -301,6 +306,7 @@ class QueryResult:
         self._df = df
         self._rows = rows
         self.from_cache = from_cache
+        self.is_estimated_count = is_estimated_count
 
     @property
     def df(self) -> Any:

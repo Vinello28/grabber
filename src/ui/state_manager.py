@@ -56,8 +56,14 @@ DATASET_DEPENDENT_KEYS = [
     "last_agg_cols",
     "last_agg_time",
     "last_agg_fingerprint",
+    "last_agg_total_groups",
+    "last_agg_spec",
     "last_distinct_df",
     "last_distinct_fingerprint",
+    "last_distinct_total_values",
+    "last_distinct_spec",
+    "ignored_filter_labels",
+    "export_apply_viewer_opts",
 ]
 
 
@@ -125,6 +131,44 @@ def clear_group_widget_keys(grp: dict[str, Any]) -> None:
         eid = entry.get("id")
         if eid:
             clear_entry_widget_keys(eid)
+
+
+def clear_derived_results_state() -> None:
+    """Clear cached aggregation, distinct, and export results (e.g. after cache invalidation/re-indexing)."""
+    for key in (
+        "last_agg_df",
+        "last_agg_cols",
+        "last_agg_time",
+        "last_agg_fingerprint",
+        "last_agg_total_groups",
+        "last_agg_spec",
+        "last_distinct_df",
+        "last_distinct_fingerprint",
+        "last_distinct_total_values",
+        "last_distinct_spec",
+        "last_export_path",
+        "last_export_size_mb",
+        "last_export_rows",
+        "last_export_fmt",
+        "last_export_fingerprint",
+        "persistent_download_btn",
+        "prep_browser_dl",
+    ):
+        st.session_state.pop(key, None)
+
+
+def render_data_integrity_notices(engine: Any, schema: Any) -> None:
+    """Render shared notices for widened CSV columns and ingestion warnings."""
+    widened = getattr(engine, "widened_columns", None) or []
+    if widened and getattr(schema, "source_format", None) == "csv":
+        st.caption(
+            "ℹ️ Colonne con valori non compatibili con il tipo rilevato (es. 'N/D') lette come testo, "
+            "senza scartare righe: "
+            + ", ".join(f"`{c}`" for c in widened)
+            + ". Filtri e aggregazioni numeriche/temporali ignorano i soli valori non convertibili."
+        )
+    for warn in getattr(engine, "dataset_warnings", None) or []:
+        st.warning(f"⚠️ {warn}")
 
 
 def reset_dataset_ui_state() -> None:

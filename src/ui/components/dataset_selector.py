@@ -5,7 +5,6 @@ Allows users to load CSV, Parquet, or XML datasets from local paths or presets.
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import sys
@@ -13,25 +12,20 @@ import sys
 import streamlit as st
 
 from src.adapters.detector import DatasetDetector
+from src.adapters.xml_adapter import XmlAdapter
 from src.core.models import DatasetSchema
 from src.engine.duckdb_engine import DuckDBEngine
 from src.ui.file_picker import pick_system_file, pick_system_folder
-from src.ui.state_manager import reset_dataset_ui_state
+from src.ui.state_manager import clear_derived_results_state, reset_dataset_ui_state
 
 
 def _is_xml_cache_complete(cache_path, total_xml_files: int) -> tuple[bool, int]:
-    """Check completion via atomic manifest.json first, falling back to part_<idx> inspection."""
+    """Require valid manifest.json alongside Parquet parts; count partial part_<idx> files otherwise."""
     if total_xml_files <= 0 or not cache_path.exists():
         return False, 0
 
-    manifest_file = cache_path / "manifest.json"
-    if manifest_file.exists():
-        try:
-            data = json.loads(manifest_file.read_text(encoding="utf-8"))
-            if data.get("completed") is True and int(data.get("total_files", -1)) == total_xml_files:
-                return True, total_xml_files
-        except Exception:
-            pass
+    if XmlAdapter.has_valid_cache(cache_path, expected_files=total_xml_files):
+        return True, total_xml_files
 
     existing_parts: set[int] = set()
     for pf in cache_path.glob("**/*.parquet"):
@@ -40,8 +34,8 @@ def _is_xml_cache_complete(cache_path, total_xml_files: int) -> tuple[bool, int]
             existing_parts.add(part_num)
         except (IndexError, ValueError):
             pass
-    indexed_count = len(existing_parts)
-    return (indexed_count >= total_xml_files), indexed_count
+    indexed_count = min(len(existing_parts), max(0, total_xml_files - 1)) if existing_parts else 0
+    return False, indexed_count
 
 
 def render_dataset_selector(engine: DuckDBEngine) -> DatasetSchema | None:
@@ -188,7 +182,7 @@ def render_dataset_selector(engine: DuckDBEngine) -> DatasetSchema | None:
             elif active_schema.source_format == "csv":
                 analysis = DatasetDetector.analyze_path(active_schema.source_path)
                 cache_path = engine.csv_adapter.get_cache_path(analysis["files"])
-                is_indexed = cache_path.exists() and any(cache_path.glob("**/*.parquet"))
+                is_indexed = engine.csv_adapter.has_valid_cache(cache_path, expected_files=len(analysis["files"]))
 
                 if not is_indexed:
                     st.sidebar.info(
@@ -209,8 +203,13 @@ def render_dataset_selector(engine: DuckDBEngine) -> DatasetSchema | None:
                             _run_csv_indexing(engine, active_schema, clean_cache=True)
                         if st.button("🗑️ Rimuovi cache di questo CSV", key="btn_remove_csv_cache", use_container_width=True):
                             shutil.rmtree(cache_path, ignore_errors=True)
+                            clear_derived_results_state()
+                            st.session_state["current_page"] = 1
+                            if "page_num_input" in st.session_state:
+                                st.session_state["page_num_input"] = 1
                             new_schema = engine.connect_dataset(active_schema.source_path)
                             st.session_state["schema"] = new_schema
+                            st.session_state["_active_files_sig"] = getattr(engine, "_current_files_sig", None)
                             st.session_state["_toast_msg"] = (
                                 "Cache rimossa. Il dataset è tornato in lettura diretta da CSV."
                             )
@@ -228,7 +227,10 @@ def render_dataset_selector(engine: DuckDBEngine) -> DatasetSchema | None:
             size_str = f"{size_gb:.2f} GB" if size_gb >= 1.0 else f"{size_mb:.1f} MB"
             st.sidebar.markdown(f"**Dimensione su disco:** `{size_str}`")
         if active_schema.row_count_estimate is not None:
-            st.sidebar.markdown(f"**Righe stimate:** `{active_schema.row_count_estimate:,}`")
+            is_est = bool(getattr(active_schema, "row_count_is_estimated", False))
+            label = "Righe stimate" if is_est else "Righe totali"
+            prefix = "~" if is_est else ""
+            st.sidebar.markdown(f"**{label}:** `{prefix}{active_schema.row_count_estimate:,}`")
         st.sidebar.markdown(f"**Colonne:** `{len(active_schema.columns)}`")
 
     st.sidebar.divider()
@@ -254,6 +256,7 @@ def _run_xml_indexing(engine: DuckDBEngine, schema: DatasetSchema, clean_cache: 
     try:
         with st.spinner("Conversione streaming multi-core in corso..."):
             engine.index_xml_dataset(progress_callback=on_progress, clean_cache=clean_cache)
+        clear_derived_results_state()
         if engine.current_schema is not None:
             st.session_state["schema"] = engine.current_schema
         st.session_state["_toast_msg"] = "Indicizzazione XML completata con successo!"
@@ -277,6 +280,7 @@ def _run_csv_indexing(engine: DuckDBEngine, schema: DatasetSchema, clean_cache: 
     try:
         with st.spinner("Conversione vettorializzata CSV in Parquet (ZSTD)..."):
             engine.index_csv_dataset(progress_callback=on_progress, clean_cache=clean_cache)
+        clear_derived_results_state()
         if engine.current_schema is not None:
             st.session_state["schema"] = engine.current_schema
         st.session_state["_toast_msg"] = "Indicizzazione CSV completata con successo!"

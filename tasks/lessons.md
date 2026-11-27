@@ -297,3 +297,23 @@
 
 
 
+
+## Campionamento ≠ garanzia per i codici con zeri iniziali
+- L'inferenza dei tipi CSV (sniffer DuckDB `sample_size=100000` + hint su testa del file e 16 punti sparsi) è probabilistica: un solo codice con zero iniziale (P.IVA, CAP) fuori dai campioni fa dedurre `BIGINT` e lo zero viene perso **in silenzio** (il cast `'0123'→123` riesce, quindi il widening sugli errori di conversione non scatta). Riprodotto il 2026-11-20 con 300k righe.
+- **Rule**: Non definire mai "sicura" un'inferenza dei tipi basata su campioni quando un errore comporta perdita di dati senza errore visibile. Distinguere sempre tipo *fisico* (perdita dati) e tipo *logico* (solo UI/filtri) e verificare il primo su tutti i valori, con una scansione vettoriale in DuckDB.
+
+## Integrità Dati Scientifici, Localizzazione Numerica e Troncamenti Silenziosi
+- `COALESCE(TRY_CAST(col AS DOUBLE), ...)` legge `'1.000'` (migliaia italiane) come `1.0` perché `TRY_CAST` accetta il punto come decimale; allo stesso modo `_DOT_DECIMAL_RE` su `'1.000'` bloccava `decimal_separator=','` su CSV europei. Inoltre DuckDB CSV sniffer arrotonda silenziosamente float tardivi (oltre le 100k righe) a `BIGINT` e casta ID >=19 cifre a `DOUBLE`.
+- **Rule**:
+  1. Verificare nella scansione full-file `all_varchar=true` anche float tardivi (forzare `DOUBLE`), ID >=19 cifre (forzare `VARCHAR`), e convenzione migliaia italiana (`locale='eu'`), senza mai cortocircuitare `'1.000'` a `1.0` quando la colonna usa formattazione europea.
+  2. Non abilitare mai `PRAGMA preserve_insertion_order=false` su query paginate senza tie-breaker deterministico, e non accettare mai cache XML parziali senza `manifest.json` valido.
+  3. Non permettere mai export con filtri ignorati attivi né esportazioni di aggregazioni/distinct troncate al limite UI senza avviso esplicito ed opzione completa; per Stata usare `FORCE_QUOTE` sulle colonne testo e fornire `stringcols(...)`.
+
+## Persistenza Metadati Parquet, Precisione Decimale/HUGEINT e Stata Import
+- **Persistenza `manifest.json` e disambiguazione numerica**:
+  - Salvare in `manifest.json` (`column_metadata`, `eu_numeric_columns`, `long_int_columns`, `zero_padded_columns`, `widened_columns`) così la riconnessione da cache Parquet preserva `numeric_locale`, ID > 2^53 e tipi effettivi senza regressioni post-indicizzazione.
+  - Nei CSV con `;`/`\t`/`|` evitare qualsiasi promozione a migliaia EU da un singolo punto (`1.200..1.209`) se non esistono virgole decimali o gruppi doppi (`1.000.000`), e verificare sempre sull'intera tabella che le colonne `VARCHAR` candidate `NUMERIC` mantengano >= 90% di valori numerici validi.
+- **Precisione `DECIMAL(P,S)`, `HUGEINT`, XML/RNA e Stata**:
+  - Su colonne `DECIMAL(P, S)`, non emettere mai letterali nudi con scala > `S` (es. `1e-7` su `DECIMAL(38,6)`): DuckDB allargherebbe la scala riducendo le cifre intere disponibili fino al crash per overflow. Quantizzare/filtrare per scala e intervallo esatti `[min_val, max_val]`.
+  - Sommare importi XML/RNA con `Decimal(prec=50)` senza arrotondamenti arbitrari e senza sopprimere valori multi-componente o sotto-alberi generici; mantenere coerente `DataType.TEXT` per colonne codice (`is_code_like_column`) sia prima sia dopo l'indicizzazione Parquet.
+  - Per i comandi Stata `import delimited` includere sempre `maxquotedrows(unlimited)`, compound quotes se il path contiene `"`, e inserire in `stringcols(...)` anche le colonne native/testo con interi `|v| > 2^53` o `HUGEINT`/`UHUGEINT`.

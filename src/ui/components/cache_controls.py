@@ -12,7 +12,7 @@ from typing import Any
 import streamlit as st
 
 from src.core.paths import clear_cache, format_bytes, get_cache_size_bytes
-from src.ui.state_manager import reset_dataset_ui_state
+from src.ui.state_manager import clear_derived_results_state, reset_dataset_ui_state
 
 
 @st.fragment
@@ -42,13 +42,22 @@ def render_cache_controls(engine: Any = None):
             gc.collect()
 
             active_path = st.session_state.get("active_dataset_path")
+            clear_derived_results_state()
             if engine is not None and active_path and st.session_state.get("schema") is not None:
-                with contextlib.suppress(Exception):
+                try:
                     if is_active_xml:
                         reset_dataset_ui_state()
+                    else:
+                        st.session_state["current_page"] = 1
+                        if "page_num_input" in st.session_state:
+                            st.session_state["page_num_input"] = 1
                     new_schema = engine.connect_dataset(active_path)
                     st.session_state["schema"] = new_schema
                     st.session_state["active_dataset_path"] = active_path
+                    st.session_state["_active_files_sig"] = getattr(engine, "_current_files_sig", None)
+                except Exception as e:
+                    st.session_state["schema"] = None
+                    st.error(f"Errore nel ricaricare il dataset attivo dopo lo svuotamento cache: {e}")
             gc.collect()
             st.session_state["_toast_msg"] = f"Cache svuotata ({format_bytes(freed)} liberati)."
             st.rerun()

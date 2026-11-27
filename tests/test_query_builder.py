@@ -43,11 +43,11 @@ def test_numeric_filters():
 
     spec = QuerySpec(filters=[FilterRule("VALORE", FilterOperator.GTE, "100.5")])
     where = QueryBuilder.build_where_clause(spec, cols)
-    assert 'TRY_CAST("VALORE" AS DOUBLE) >= 100.5' in where
+    assert QueryBuilder.numeric_text_expr('"VALORE"') + ' >= 100.5' in where
 
     spec_btw = QuerySpec(filters=[FilterRule("VALORE", FilterOperator.BETWEEN, "10", value_to="50")])
     where_btw = QueryBuilder.build_where_clause(spec_btw, cols)
-    assert 'TRY_CAST("VALORE" AS DOUBLE) BETWEEN 10.0 AND 50.0' in where_btw
+    assert QueryBuilder.numeric_text_expr('"VALORE"') + ' BETWEEN 10.0 AND 50.0' in where_btw
 
 
 def test_categorical_filter():
@@ -82,7 +82,8 @@ def test_aggregated_query():
         limit=10,
     )
     sql = QueryBuilder.build_select_query("test_table", spec, cols)
-    assert 'SELECT "REGIONE", COUNT(*) AS "tot", SUM(TRY_CAST("IMPORTO" AS DOUBLE)) AS "somma"' in sql
+    num = QueryBuilder.numeric_text_expr('"IMPORTO"')
+    assert f'SELECT "REGIONE", COUNT(*) AS "tot", SUM({num}) AS "somma"' in sql
     assert 'FROM test_table' in sql
     assert 'GROUP BY "REGIONE"' in sql
     assert 'LIMIT 10' in sql
